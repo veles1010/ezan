@@ -3,108 +3,59 @@ import 'package:flutter/material.dart';
 class PrivacyPolicyScreen extends StatelessWidget {
   const PrivacyPolicyScreen({super.key});
 
-  static const _effectiveDate = '3 Aralık 2026';
+  static const _effectiveDate = '6 Aralık 2026';
+  static const _intro =
+      'Ezan Zamanı seçtiğiniz yer için namaz vakitlerini, Ramazan imsakiyesini ve kıble yönünü gösterir. İsterseniz vakit hatırlatmaları ayarlayabilirsiniz. Uygulamada hesap oluşturma veya harici hesapla giriş bulunmaz.';
   static const _sections = <(String, List<String>)>[
     (
-      "Uygulama hakkında",
+      'Konum ve vakit sorguları',
       [
-        "Ezan Zamanı, seçtiğiniz yerin namaz vakitlerini ve Ramazan imsakiyesini "
-            "gösterir, yerel hatırlatmaları zamanlar ve kıble yönünü hesaplar. "
-            "Uygulamada hesap oluşturma özelliği bulunmaz.",
+        'Android 1.0.1 sürümünde Konumum düğmesine dokunup sistem izni verdiğinizde uygulama yaklaşık cihaz konumunu bir defalık isteyebilir. Önerilen il veya ilçeyi onaylayabilir ya da elle seçim yapabilirsiniz. Bu sürüm Android’de kıble açısını seçili yer üzerinden hesaplar. Android 1.0.1’den önceki sürümlerde Konumum veya Kıble ekranı, verdiğiniz sistem iznine bağlı olarak hassas konum isteyebilir.',
+        'iOS’ta Konumum veya Kıble ekranı cihaz konumu isteyebilir. Konumun doğruluğu verdiğiniz izne ve iOS’un Hassas Konum ayarına bağlıdır. Android ve iOS’ta konum izinlerini cihaz ayarlarından yönetebilirsiniz.',
+        'Konumum özelliği, koordinatlardan il ve ilçe bulmak için cihaz platformunun coğrafi kodlama hizmetini kullanır. Yer koordinatı hazır bulunmadığında platform hizmetine il veya ilçe adı da iletilebilir. Bu hizmet, cihazın yapılandırmasına göre bir ağ sağlayıcısı kullanabilir.',
+        'Namaz vakitlerini getirmek için Aladhan’a HTTPS üzerinden seçili yerin koordinatları, tarih ve hesaplama yöntemi gönderilir. İmsakiye sorguları il veya ilçe, ülke, takvim ve yöntem bilgisi kullanır. Vakit sorgusundaki koordinatlar seçili yeri temsil eder. Yer elle seçildiğinde de çevrimiçi vakit sorgusu bu yer bilgisiyle yapılır.',
+        'Android 1.0.1 sürümünde bildirim takvimini güncel tutmak için uygulama açık değilken de Aladhan’dan vakit bilgisi istenebilir. Bu sorgular daha önce seçtiğiniz il veya ilçeyi temsil eden koordinatları, ilgili tarihleri ve hesaplama yöntemini kullanır. Android’in arka plan çalışma koşulları sorgunun zamanını etkiler.',
+        'Güncellemeden sonra uygulama, seçili yerin koordinatlarını o yer için cihazda kayıtlı bilgilerden veya uygulamayla gelen il ve ilçe koordinat kataloğundan alabilir. Bu arka plan vakit sorguları için cihazınızın anlık konumu istenmez. Bazı yerlerde bu işlem için uygulamayı açmanız gerekebilir. Doğrulanmış vakitler mevcut olduğunda Android, hatırlatmaları bugün dahil yedi takvim gününe kadar cihazda planlayabilir.',
       ],
     ),
     (
-      "Android’de konum ve yer seçimi",
+      'Reklam ve gizlilik tercihleri',
       [
-        "Yayıma hazırlanan Android sürümünde, Konumum düğmesine bastığınızda ve "
-            "sistemden izin verdiğinizde uygulama cihazınızın yaklaşık konumunu bir kez "
-            "almayı dener. Bulunan il veya ilçe önerisini onaylayabilir, değiştirebilir "
-            "ya da iptal edebilirsiniz. Onay verene kadar kayıtlı yeriniz korunur. "
-            "Konum izni vermeden de il ve ilçenizi elle seçebilirsiniz. Android’de "
-            "kıble yönü kayıtlı il veya ilçenin koordinatlarına göre hesaplanır ve "
-            "pusula yönü cihazın sensörlerinden okunur.",
-        "Önceki Android sürümleri, izin verilirse Konumum veya Kıble için hassas "
-            "cihaz konumuna erişebilir. Konumun nasıl kullanıldığı, cihazınızda yüklü "
-            "uygulama sürümüne bağlıdır.",
+        'Uygulama reklam göstermek için Google AdMob kullanır. Android’de Google Mobile Ads SDK, varsayılan olarak IP adresi, reklam veya cihaz tanımlayıcıları, uygulama etkileşimleri, kilitlenme günlükleri ve performans tanılama bilgilerini toplar ve Google ile paylaşır. Google bu verileri reklam sunma, ölçüm ve sahtekârlığı önleme amacıyla işleyebilir. Verilerin işlenmesi SDK sürümüne, reklam yapılandırmasına ve gizlilik tercihlerinize göre değişebilir. Cihaz konum izni kapalıyken de IP adresinden genel konum tahmini yapılabilir.',
+        'Uygulama sürümüne ve bölgeye bağlı olarak Google’ın UMP gizlilik formu gösterilebilir. Sunulduğu durumlarda reklam gizliliği tercihlerinizi Ayarlar → Gizlilik Seçenekleri üzerinden yönetebilirsiniz. iOS’ta Apple’ın Uygulama Takibi Şeffaflığı (ATT) izni de istenebilir. Takip veya reklam kişiselleştirme tercihleriniz, reklam sunumu ve güvenlik için gerekli bazı işlemleri durdurmayabilir.',
       ],
     ),
     (
-      "iOS’ta konum ve kıble",
+      'Yerel saklama ve bildirimler',
       [
-        "Konumum düğmesine bastığınızda veya Kıble ekranını açtığınızda uygulama "
-            "cihaz konumunu bir kez isteyebilir. Sonucun doğruluğu iOS konum izninize "
-            "ve hassas konum ayarınıza bağlıdır. Konumum ile bulunan il veya ilçe "
-            "doğrudan uygulanabilir. Yer seçimini elle değiştirebilirsiniz. Kıble açısı "
-            "ve pusula yönü cihazda hesaplanır. Uygulamanın konum iznini cihaz "
-            "ayarlarından yönetebilirsiniz.",
+        'Seçili yer, favoriler, tema, vakit önbelleği ve bildirim tercihleri cihazda saklanabilir. Android ana ekran widget’ı seçili yer adını ve vakitleri cihazdaki verilerden okur. Hatırlatmalar cihazda planlanır. Bunları uygulama ayarlarından ve cihazın bildirim ayarlarından yönetebilirsiniz.',
+        'Cihazınızın sunduğu uygulama verisi temizleme veya kaldırma seçenekleri yerel verileri yönetmenizi sağlar. Cihaz yedekleri işletim sistemi ayarlarınıza bağlıdır. Yerel temizleme, Aladhan, Google veya başka bir platform sağlayıcısı tarafından işlenmiş kayıtları otomatik olarak silmez. Harici kayıtlarla ilgili saklama ve silme bilgileri için ilgili sağlayıcının açıklamalarına başvurabilirsiniz.',
       ],
     ),
     (
-      "Konum çözümleme ve vakit hizmetleri",
+      'İletişim',
       [
-        "Cihazın enlem ve boylamı, il veya ilçeyi bulmak için Android’in ya da "
-            "Apple’ın konum çözümleme hizmetine iletilir. Seçili yerin koordinatı "
-            "uygulamada önceden tanımlı değilse yer adı da koordinata çevrilmek üzere "
-            "bu hizmete verilebilir. Platform hizmeti bu işlemler için ağ kullanabilir.",
-        "Ezan Zamanı namaz vakitlerini almak için seçili yere ait koordinatları, "
-            "tarihi ve hesaplama yöntemini HTTPS üzerinden Aladhan’a gönderir. Ramazan "
-            "imsakiyesi için seçili il veya ilçe bilgisi, ülke ve ilgili takvim ve "
-            "hesaplama bilgileri gönderilir. Namaz vakti sorgusunda kullanılan "
-            "koordinatlar seçili yeri temsil eder.",
+        'Gizlilikle ilgili sorularınız için veles10@gmail.com adresine yazabilirsiniz.',
       ],
+    ),
+  ];
+  static const _references = <(String, String)>[
+    ('Google gizlilik politikası', 'https://policies.google.com/privacy'),
+    (
+      'Google AdMob veri açıklaması',
+      'https://developers.google.com/admob/android/privacy/play-data-disclosure',
     ),
     (
-      "Cihazda saklanan bilgiler",
-      [
-        "Seçili il ve ilçe, favori yerler, tema ve bildirim tercihleri uygulama "
-            "verilerinde saklanır. Android ana ekran widget’ı seçili yer adını, vakit "
-            "çizelgesini ve sıradaki vakit bilgilerini cihazda saklar ve okur. Namaz "
-            "vakti hatırlatmaları işletim sistemi üzerinden yerel olarak zamanlanır. "
-            "Bildirimleri uygulama veya cihaz ayarlarından yönetebilirsiniz.",
-      ],
+      'Android coğrafi kodlama',
+      'https://developer.android.com/reference/android/location/Geocoder',
     ),
     (
-      "Reklamlar ve gizlilik seçenekleri",
-      [
-        "Ezan Zamanı reklam göstermek için Google AdMob kullanır. Google’ın reklam "
-            "hizmetleri IP adresini, cihaz veya reklam tanımlayıcılarını, uygulama "
-            "etkileşimlerini ve tanılama bilgilerini reklam sunma, ölçüm ve "
-            "sahtekârlığı önleme gibi amaçlarla işleyebilir. Uygulamanın konum izni "
-            "kapalı olsa bile Google, IP adresinden genel konum tahmini yapabilir.",
-        "Uygulama, Google Kullanıcı Mesajlaşma Platformu (UMP) ile reklam gizliliği "
-            "tercihinin gerekip gerekmediğini kontrol eder ve gerektiğinde ilgili formu "
-            "gösterir. Ayarlar’da Gizlilik seçenekleri gösterildiğinde formu yeniden "
-            "açabilirsiniz. iOS’ta reklam yapılandırmasına ve sistem durumuna bağlı "
-            "olarak Apple’ın App Tracking Transparency (ATT) izin istemi "
-            "gösterilebilir. İzleme iznini iOS ayarlarından yönetebilirsiniz.",
-      ],
+      'Apple coğrafi kodlama',
+      'https://developer.apple.com/documentation/corelocation/clgeocoder',
     ),
-    (
-      "Saklama ve silme",
-      [
-        "Yerel tercihler uygulama verilerinde tutulur. Yer ve bildirim "
-            "tercihlerinizi uygulama içinde değiştirebilirsiniz. İşletim sisteminizin "
-            "sunduğu uygulama verilerini temizleme veya uygulamayı kaldırma "
-            "işlemleriyle cihazdaki uygulama verilerini yönetebilirsiniz. Yedekleme ve "
-            "geri yükleme, işletim sistemi ve cihaz ayarlarına bağlıdır.",
-        "Cihazda yapılan temizlik, üçüncü taraf hizmetlerinin kendi kayıtlarını "
-            "otomatik olarak silmez. Harici sağlayıcılardaki kayıtların saklanması ve "
-            "silinmesi ilgili hizmetin koşullarına ve sunduğu kontrollere bağlıdır.",
-      ],
-    ),
-    (
-      "İletişim",
-      [
-        "Gizlilik, saklama veya silme hakkında sorularınız için veles10@gmail.com "
-            "adresine yazabilirsiniz.",
-      ],
-    ),
-    (
-      "Hizmet sağlayıcılarının açıklamaları",
-      [
-        "Google Gizlilik Politikası · Apple Gizlilik Politikası · Aladhan hizmet koşulları",
-      ],
-    ),
+    ('Apple gizlilik politikası', 'https://www.apple.com/legal/privacy/'),
+    ('Aladhan hizmet koşulları', 'https://aladhan.com/credits-and-terms'),
+    ('Aladhan vakit hizmeti', 'https://aladhan.com/prayer-times-api'),
   ];
 
   @override
@@ -126,12 +77,19 @@ class PrivacyPolicyScreen extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(
-              'Taslak yürürlük tarihi: $_effectiveDate',
+              'Yürürlük tarihi: $_effectiveDate',
               style: textTheme.bodyMedium,
             ),
             const SizedBox(height: 16),
+            Text(_intro, style: textTheme.bodyLarge),
+            const SizedBox(height: 12),
             for (final (heading, paragraphs) in _sections)
               _PolicyCard(heading: heading, paragraphs: paragraphs),
+            for (final (label, url) in _references)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+                child: SelectableText('$label\n$url'),
+              ),
           ],
         ),
       ),
