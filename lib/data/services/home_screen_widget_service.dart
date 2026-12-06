@@ -1,181 +1,119 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 
 import '../models/daily_prayer_times.dart';
-import '../models/prayer_time.dart';
 import '../repositories/api_prayer_times_repository.dart';
-import '../repositories/mock_prayer_times_repository.dart';
 import '../repositories/prayer_times_repository.dart';
 import 'home_widget_client.dart';
+import 'prayer_time_zone.dart';
 import 'selected_city_service.dart';
 
 class HomeScreenWidgetService {
   HomeScreenWidgetService({
     SelectedCityService? selectedCityService,
     PrayerTimesRepository? repository,
-    PrayerTimesRepository? fallbackRepository,
     HomeWidgetClient? homeWidgetClient,
-  })  : _selectedCityService = selectedCityService ?? SelectedCityService(),
-        _repository = repository ?? ApiPrayerTimesRepository(),
-        _fallbackRepository = fallbackRepository ?? MockPrayerTimesRepository(),
-        _homeWidgetClient = homeWidgetClient ?? const HomeWidgetClient();
+    DateTime Function()? now,
+  }) : _selectedCityService = selectedCityService ?? SelectedCityService(),
+       _repository = repository ?? ApiPrayerTimesRepository(),
+       _homeWidgetClient = homeWidgetClient ?? const HomeWidgetClient(),
+       _now = now ?? DateTime.now;
 
-  static const String widgetCityNameKey = 'widget_city_name';
-  static const String widgetNextPrayerNameKey = 'widget_next_prayer_name';
-  static const String widgetNextPrayerTimeKey = 'widget_next_prayer_time';
-  static const String widgetNextPrayerTargetMillisKey =
-      'widget_next_prayer_target_millis';
-  static const String widgetPrayerScheduleKey = 'widget_prayer_schedule';
-  static const String androidWidgetProviderName =
+  static const widgetPrayerScheduleKey = 'widget_verified_prayer_schedule_v2';
+  static const androidWidgetProviderName =
       'com.veles.ezanvakti.PrayerTimesWidgetProvider';
 
   final SelectedCityService _selectedCityService;
   final PrayerTimesRepository _repository;
-  final PrayerTimesRepository _fallbackRepository;
   final HomeWidgetClient _homeWidgetClient;
+  final DateTime Function() _now;
+  int _generation = 0;
+  String? _publishedCity;
 
   Future<void> updatePrayerTimesWidgetFromSelectedCity() async {
-    if (!_supportsAndroidHomeWidget) {
-      return;
-    }
-
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final generation = ++_generation;
+    final city = await _selectedCityService.readSelectedCity();
+    if (generation != _generation) return;
     try {
-      final city = await _selectedCityService.readSelectedCity();
-      if (city == null || city.isEmpty) {
-        debugPrint('Widget güncellenemedi: seçili şehir bulunamadı.');
-        await _saveSafeWidgetData();
-        return;
+      if (city != _publishedCity || city == null || city.isEmpty) {
+        await _publish(generation, city, []);
       }
+      if (generation != _generation || city == null || city.isEmpty) return;
 
-      final dailyPrayerTimes = await _loadPrayerTimes(city);
-      final nextPrayerInfo = _findNextPrayerInfo(dailyPrayerTimes);
-      if (nextPrayerInfo == null) {
-        debugPrint('Widget güncellenemedi: sonraki vakit bulunamadı.');
-        await _saveSafeWidgetData();
-        return;
-      }
-
-      await _saveWidgetData(
-        cityName: dailyPrayerTimes.city,
-        nextPrayerName: nextPrayerInfo.prayerTime.name,
-        nextPrayerTime: nextPrayerInfo.prayerTime.formattedTime,
-        nextPrayerTargetMillis:
-            nextPrayerInfo.dateTime.millisecondsSinceEpoch.toString(),
-        prayerSchedule: _serializePrayerSchedule(dailyPrayerTimes),
+      final now = _now();
+      final today = prayerDayAt(now);
+      final entries = <Map<String, Object>>[];
+      final schedule = await _repository.getDailyPrayerTimes(
+        city: city,
+        date: today,
       );
-    } catch (error, stackTrace) {
-      debugPrint('Android ana ekran widget güncellenemedi: $error');
-      debugPrintStack(stackTrace: stackTrace);
-      await _saveSafeWidgetData();
-    }
-  }
-
-  Future<DailyPrayerTimes> _loadPrayerTimes(String city) async {
-    final date = DateTime.now();
-
-    try {
-      return await _repository.getDailyPrayerTimes(city: city, date: date);
-    } catch (apiError, stackTrace) {
-      debugPrint('Widget API verisi alamadı, mock veriye geçiliyor: $apiError');
-      debugPrintStack(stackTrace: stackTrace);
-      return _fallbackRepository.getDailyPrayerTimes(city: city, date: date);
-    }
-  }
-
-  _NextPrayerInfo? _findNextPrayerInfo(DailyPrayerTimes dailyPrayerTimes) {
-    if (dailyPrayerTimes.prayerTimes.isEmpty) {
-      return null;
-    }
-
-    final now = DateTime.now();
-    for (final prayerTime in dailyPrayerTimes.prayerTimes) {
-      final prayerDateTime = prayerTime.dateTimeOn(dailyPrayerTimes.date);
-      if (prayerDateTime.isAfter(now)) {
-        return _NextPrayerInfo(
-          prayerTime: prayerTime,
-          dateTime: prayerDateTime,
-        );
+      if (prayerCivilDay(schedule.date) != today || generation != _generation) {
+        return;
+      }
+      _appendSchedule(entries, schedule, today);
+      final prayers = schedule.prayerTimes;
+      if (prayers.length >= 2 &&
+          !now.isBefore(prayers[prayers.length - 2].dateTimeOn(today))) {
+        final tomorrow = prayerCivilDay(today, 1);
+        try {
+          final next = await _repository.getDailyPrayerTimes(
+            city: city,
+            date: tomorrow,
+          );
+          if (prayerCivilDay(next.date) == tomorrow) {
+            _appendSchedule(entries, next, tomorrow);
+          }
+        } catch (_) {
+          // Keep today's verified entries when tomorrow is unavailable.
+        }
+      }
+      await _publish(generation, city, entries);
+    } catch (error) {
+      debugPrint('Android widget vakitleri güncellenemedi: $error');
+      try {
+        await _publish(generation, city, []);
+      } catch (error) {
+        debugPrint('Android widget güvenli verisi yazılamadı: $error');
       }
     }
-
-    final firstPrayer = dailyPrayerTimes.prayerTimes.first;
-    final tomorrow = dailyPrayerTimes.date.add(const Duration(days: 1));
-    return _NextPrayerInfo(
-      prayerTime: firstPrayer,
-      dateTime: firstPrayer.dateTimeOn(tomorrow),
-    );
   }
 
-  Future<void> _saveWidgetData({
-    required String cityName,
-    required String nextPrayerName,
-    required String nextPrayerTime,
-    required String nextPrayerTargetMillis,
-    required String prayerSchedule,
-  }) async {
-    await _homeWidgetClient.saveWidgetData(widgetCityNameKey, cityName);
-    await _homeWidgetClient.saveWidgetData(
-      widgetNextPrayerNameKey,
-      nextPrayerName,
-    );
-    await _homeWidgetClient.saveWidgetData(
-      widgetNextPrayerTimeKey,
-      nextPrayerTime,
-    );
-    await _homeWidgetClient.saveWidgetData(
-      widgetNextPrayerTargetMillisKey,
-      nextPrayerTargetMillis,
-    );
+  void _appendSchedule(
+    List<Map<String, Object>> entries,
+    DailyPrayerTimes schedule,
+    DateTime day,
+  ) {
+    final date = day.toIso8601String().substring(0, 10);
+    for (final prayer in schedule.prayerTimes) {
+      entries.add({
+        'day': date,
+        'name': prayer.name,
+        'time': prayer.formattedTime,
+        'epoch': prayer.dateTimeOn(day).millisecondsSinceEpoch,
+      });
+    }
+  }
+
+  Future<void> _publish(
+    int generation,
+    String? city,
+    List<Map<String, Object>> entries,
+  ) async {
+    if (generation != _generation) return;
     await _homeWidgetClient.saveWidgetData(
       widgetPrayerScheduleKey,
-      prayerSchedule,
+      jsonEncode({
+        'zone': prayerTimeZoneName,
+        'city': city,
+        'entries': entries,
+      }),
     );
+    if (generation != _generation) return;
+    _publishedCity = city;
     await _homeWidgetClient.updateWidget(
       qualifiedAndroidName: androidWidgetProviderName,
     );
   }
-
-  Future<void> _saveSafeWidgetData() async {
-    try {
-      await _saveWidgetData(
-        cityName: 'Ezan Zamanı',
-        nextPrayerName: '--',
-        nextPrayerTime: '--:--',
-        nextPrayerTargetMillis: '0',
-        prayerSchedule: '',
-      );
-    } catch (error, stackTrace) {
-      debugPrint('Güvenli widget verisi yazılamadı: $error');
-      debugPrintStack(stackTrace: stackTrace);
-    }
-  }
-
-  bool get _supportsAndroidHomeWidget {
-    return !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-  }
-
-  String _serializePrayerSchedule(DailyPrayerTimes dailyPrayerTimes) {
-    return dailyPrayerTimes.prayerTimes.map((prayerTime) {
-      final targetMillis = prayerTime
-          .dateTimeOn(dailyPrayerTimes.date)
-          .millisecondsSinceEpoch
-          .toString();
-      return '${_cleanSchedulePart(prayerTime.name)}|'
-          '${_cleanSchedulePart(prayerTime.formattedTime)}|'
-          '$targetMillis';
-    }).join(';');
-  }
-
-  String _cleanSchedulePart(String value) {
-    return value.replaceAll('|', ' ').replaceAll(';', ' ').trim();
-  }
-}
-
-class _NextPrayerInfo {
-  const _NextPrayerInfo({
-    required this.prayerTime,
-    required this.dateTime,
-  });
-
-  final PrayerTime prayerTime;
-  final DateTime dateTime;
 }

@@ -5,9 +5,11 @@ import 'package:http/http.dart' as http;
 import '../models/ramadan_prayer_day.dart';
 import '../turkey_cities_districts.dart';
 
+import 'prayer_time_zone.dart';
+
 class RamadanPrayerTimesApiService {
   RamadanPrayerTimesApiService({http.Client? client})
-      : _client = client ?? http.Client();
+    : _client = client ?? http.Client();
 
   static const String _baseUrl = 'https://api.aladhan.com/v1';
   static const String _country = 'Turkey';
@@ -27,9 +29,7 @@ class RamadanPrayerTimesApiService {
     );
     final uri = Uri.parse(
       '$_baseUrl/hijriCalendarByCity/$hijriYear/$_ramadanMonth',
-    ).replace(
-      queryParameters: _cityQueryParameters(location),
-    );
+    ).replace(queryParameters: _cityQueryParameters(location));
 
     final response = await _client.get(uri);
     if (response.statusCode != 200) {
@@ -76,10 +76,8 @@ class RamadanPrayerTimesApiService {
     DateTime? date,
   }) async {
     final uri = Uri.parse(
-      '$_baseUrl/timingsByCity/${_formatApiDate(date ?? DateTime.now())}',
-    ).replace(
-      queryParameters: _cityQueryParameters(location),
-    );
+      '$_baseUrl/timingsByCity/${_formatApiDate(date ?? prayerDayAt(DateTime.now()))}',
+    ).replace(queryParameters: _cityQueryParameters(location));
 
     final response = await _client.get(uri);
     if (response.statusCode != 200) {
@@ -97,9 +95,7 @@ class RamadanPrayerTimesApiService {
 
     final data = decoded['data'];
     if (data is! Map<String, dynamic>) {
-      throw const RamadanPrayerTimesApiException(
-        'Hicri yıl verisi geçersiz.',
-      );
+      throw const RamadanPrayerTimesApiException('Hicri yıl verisi geçersiz.');
     }
 
     final dateData = data['date'];
@@ -133,8 +129,7 @@ class RamadanPrayerTimesApiService {
 
     final hijri = dateData['hijri'];
     final gregorian = dateData['gregorian'];
-    if (hijri is! Map<String, dynamic> ||
-        gregorian is! Map<String, dynamic>) {
+    if (hijri is! Map<String, dynamic> || gregorian is! Map<String, dynamic>) {
       return null;
     }
 
@@ -175,7 +170,7 @@ class RamadanPrayerTimesApiService {
       return null;
     }
 
-    return DateTime(year, month, day);
+    return DateTime.utc(year, month, day);
   }
 
   String? _parseTime(Object? value) {

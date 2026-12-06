@@ -1,3 +1,7 @@
+import 'package:timezone/timezone.dart' as tz;
+
+import '../services/prayer_time_zone.dart';
+
 class PrayerTime {
   const PrayerTime({
     required this.name,
@@ -12,7 +16,14 @@ class PrayerTime {
   String get formattedTime => '${_twoDigits(hour)}:${_twoDigits(minute)}';
 
   DateTime dateTimeOn(DateTime date) {
-    return DateTime(date.year, date.month, date.day, hour, minute);
+    return tz.TZDateTime(
+      prayerTimeZone,
+      date.year,
+      date.month,
+      date.day,
+      hour,
+      minute,
+    );
   }
 
   static String _twoDigits(int value) {

@@ -4,11 +4,16 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_compass/flutter_compass.dart';
 
+import '../../../data/services/location_service.dart';
 import '../../../data/services/selected_city_service.dart';
 import '../../../data/services/qibla_service.dart';
+import '../../../data/turkey_cities_districts.dart';
+import '../../city_selection/presentation/city_selection_screen.dart';
 
 class QiblaScreen extends StatefulWidget {
-  const QiblaScreen({super.key});
+  const QiblaScreen({super.key, this.onLocationChanged});
+
+  final Future<void> Function(String city)? onLocationChanged;
 
   @override
   State<QiblaScreen> createState() => _QiblaScreenState();
@@ -18,20 +23,74 @@ class _QiblaScreenState extends State<QiblaScreen> {
   final QiblaService _qiblaService = QiblaService();
   final SelectedCityService _selectedCityService = SelectedCityService();
 
-  late final Future<double> _qiblaAngleFuture;
-  late final Future<String> _selectedLocationFuture;
+  late Future<double> _qiblaAngleFuture;
+  late Future<String> _selectedLocationFuture;
+  bool _changingLocation = false;
+
+  bool get _usesSelectedLocation =>
+      LocationService.usesApproximateAndroidLocation;
 
   @override
   void initState() {
     super.initState();
-    _qiblaAngleFuture = _qiblaService.getCurrentLocationQiblaAngle();
+    _loadQibla();
+  }
+
+  void _loadQibla() {
     _selectedLocationFuture = _readSelectedLocation();
+    _qiblaAngleFuture = _usesSelectedLocation
+        ? _selectedLocationFuture.then((city) {
+            final location = TurkeyLocationSelection.tryParse(city);
+            if (location == null) {
+              throw StateError('Seçili yer bulunamadı.');
+            }
+            return _qiblaService.getSelectedLocationQiblaAngle(location);
+          })
+        : _qiblaService.getCurrentLocationQiblaAngle();
+  }
+
+  Future<void> _changeLocation() async {
+    final onLocationChanged = widget.onLocationChanged;
+    if (_changingLocation || onLocationChanged == null) {
+      return;
+    }
+    setState(() => _changingLocation = true);
+    try {
+      final currentCity = await _selectedLocationFuture;
+      if (!mounted) {
+        return;
+      }
+      final selectedCity = await Navigator.of(context).push<String>(
+        MaterialPageRoute<String>(
+          builder: (_) => CitySelectionScreen(currentCity: currentCity),
+        ),
+      );
+      if (mounted && selectedCity != null && selectedCity != currentCity) {
+        await onLocationChanged(selectedCity);
+        if (mounted) {
+          setState(_loadQibla);
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _changingLocation = false);
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Kıble')),
+      appBar: AppBar(
+        title: const Text('Kıble'),
+        actions: [
+          if (_usesSelectedLocation && widget.onLocationChanged != null)
+            TextButton(
+              onPressed: _changingLocation ? null : _changeLocation,
+              child: const Text('Konumu değiştir'),
+            ),
+        ],
+      ),
       body: FutureBuilder<String>(
         future: _selectedLocationFuture,
         builder: (context, locationSnapshot) {
@@ -52,12 +111,15 @@ class _QiblaScreenState extends State<QiblaScreen> {
         }
 
         if (snapshot.hasError || !snapshot.hasData) {
-          return const Center(
+          return Center(
             child: Padding(
-              padding: EdgeInsets.all(24),
+              padding: const EdgeInsets.all(24),
               child: Text(
-                'Kıble yönü hesaplanamadı. Konum iznini ve konum servisinin '
-                'açık olduğunu kontrol edin.',
+                _usesSelectedLocation
+                    ? '$selectedLocation için kıble yönü hesaplanamadı. '
+                          'Seçili yeri değiştirip tekrar deneyin.'
+                    : 'Kıble yönü hesaplanamadı. Konum iznini ve konum servisinin '
+                          'açık olduğunu kontrol edin.',
                 textAlign: TextAlign.center,
               ),
             ),
@@ -97,8 +159,8 @@ class _QiblaScreenState extends State<QiblaScreen> {
             if (deviceHeading == null) {
               final message =
                   compassSnapshot.connectionState == ConnectionState.waiting
-                      ? null
-                      : 'Bu cihazda pusula sensörü bulunamadı.';
+                  ? null
+                  : 'Bu cihazda pusula sensörü bulunamadı.';
               return _QiblaContent(
                 qiblaAngle: qiblaAngle,
                 selectedLocation: selectedLocation,
@@ -163,11 +225,21 @@ class _QiblaContent extends StatelessWidget {
           final isCompact = constraints.maxHeight < 720;
           final isVeryCompact = constraints.maxHeight < 640;
           final horizontalPadding = constraints.maxWidth < 360 ? 14.0 : 18.0;
-          final verticalPadding =
-              isVeryCompact ? 8.0 : isCompact ? 10.0 : 16.0;
-          final sectionGap = isVeryCompact ? 8.0 : isCompact ? 10.0 : 14.0;
-          final compassSize =
-              isVeryCompact ? 188.0 : isCompact ? 214.0 : 240.0;
+          final verticalPadding = isVeryCompact
+              ? 8.0
+              : isCompact
+              ? 10.0
+              : 16.0;
+          final sectionGap = isVeryCompact
+              ? 8.0
+              : isCompact
+              ? 10.0
+              : 14.0;
+          final compassSize = isVeryCompact
+              ? 188.0
+              : isCompact
+              ? 214.0
+              : 240.0;
           final cardPadding = isCompact ? 10.0 : 12.0;
           final dividerHeight = isCompact ? 10.0 : 14.0;
 
@@ -185,10 +257,11 @@ class _QiblaContent extends StatelessWidget {
                     Text(
                       'Kıble Yönü',
                       textAlign: TextAlign.center,
-                      style: (isCompact
-                              ? textTheme.titleLarge
-                              : textTheme.headlineSmall)
-                          ?.copyWith(fontWeight: FontWeight.w700),
+                      style:
+                          (isCompact
+                                  ? textTheme.titleLarge
+                                  : textTheme.headlineSmall)
+                              ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     SizedBox(height: isVeryCompact ? 4 : 6),
                     _SelectedLocationLabel(
@@ -297,9 +370,7 @@ class _QiblaCalibrationInfo extends StatelessWidget {
                 'hesaplanır. Daha doğru sonuç için telefonunuzu havada birkaç '
                 'kez 8 şekli çizerek kalibre etmeyi deneyiniz.',
                 style: (compact ? textTheme.labelSmall : textTheme.bodySmall)
-                    ?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
+                    ?.copyWith(color: colorScheme.onSurfaceVariant),
               ),
             ),
           ],
@@ -374,9 +445,12 @@ class _QiblaCompass extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final compassColor = isAligned ? Colors.green.shade700 : colorScheme.primary;
-    final borderColor =
-        isAligned ? Colors.green.shade700 : colorScheme.outlineVariant;
+    final compassColor = isAligned
+        ? Colors.green.shade700
+        : colorScheme.primary;
+    final borderColor = isAligned
+        ? Colors.green.shade700
+        : colorScheme.outlineVariant;
     final headingDegrees = deviceHeadingDegrees ?? 0;
     final compassRotation = -headingDegrees * math.pi / 180;
     final labelCounterRotation = headingDegrees * math.pi / 180;
@@ -447,11 +521,7 @@ class _QiblaCompass extends StatelessWidget {
           ),
           Transform.rotate(
             angle: arrowRotationDegrees * math.pi / 180,
-            child: Icon(
-              Icons.navigation,
-              size: arrowSize,
-              color: compassColor,
-            ),
+            child: Icon(Icons.navigation, size: arrowSize, color: compassColor),
           ),
         ],
       ),
@@ -460,10 +530,7 @@ class _QiblaCompass extends StatelessWidget {
 }
 
 class _CompassDirectionLabel extends StatelessWidget {
-  const _CompassDirectionLabel({
-    required this.label,
-    required this.rotation,
-  });
+  const _CompassDirectionLabel({required this.label, required this.rotation});
 
   final String label;
   final double rotation;
@@ -510,9 +577,7 @@ class _QiblaInfoRow extends StatelessWidget {
           child: Text(
             label,
             style: (compact ? textTheme.bodySmall : textTheme.bodyMedium)
-                ?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
+                ?.copyWith(color: colorScheme.onSurfaceVariant),
           ),
         ),
         const SizedBox(width: 12),
@@ -520,9 +585,9 @@ class _QiblaInfoRow extends StatelessWidget {
           value,
           style: (compact ? textTheme.titleSmall : textTheme.titleMedium)
               ?.copyWith(
-            color: valueColor ?? colorScheme.onSurface,
-            fontWeight: FontWeight.w700,
-          ),
+                color: valueColor ?? colorScheme.onSurface,
+                fontWeight: FontWeight.w700,
+              ),
         ),
       ],
     );

@@ -7,9 +7,13 @@ class CitySelectionScreen extends StatefulWidget {
   const CitySelectionScreen({
     super.key,
     required this.currentCity,
+    this.initialProvince,
+    this.allowFavoriteEditing = true,
   });
 
   final String? currentCity;
+  final TurkeyProvince? initialProvince;
+  final bool allowFavoriteEditing;
 
   @override
   State<CitySelectionScreen> createState() => _CitySelectionScreenState();
@@ -17,6 +21,7 @@ class CitySelectionScreen extends StatefulWidget {
 
 class _CitySelectionScreenState extends State<CitySelectionScreen> {
   final FavoriteCitiesService _favoriteCitiesService = FavoriteCitiesService();
+  final TextEditingController _searchController = TextEditingController();
 
   String _query = '';
   Set<String> _favoriteCities = <String>{};
@@ -25,7 +30,14 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
   @override
   void initState() {
     super.initState();
+    _selectedProvince = widget.initialProvince;
     _loadFavoriteCities();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
   }
 
   List<TurkeyProvince> get _filteredProvinces {
@@ -40,8 +52,8 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
 
     return sortedProvinces
         .where(
-          (province) => normalizeTurkeyLocationText(province.name)
-              .contains(query),
+          (province) =>
+              normalizeTurkeyLocationText(province.name).contains(query),
         )
         .toList();
   }
@@ -64,13 +76,10 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
       favoritePlaces[location.displayName] = location;
     }
 
-    return favoritePlaces.values.toList()
-      ..sort(
-        (first, second) => compareTurkeyLocationText(
-          first.displayName,
-          second.displayName,
-        ),
-      );
+    return favoritePlaces.values.toList()..sort(
+      (first, second) =>
+          compareTurkeyLocationText(first.displayName, second.displayName),
+    );
   }
 
   List<String> get _filteredDistricts {
@@ -132,6 +141,7 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
   }
 
   void _selectProvince(TurkeyProvince province) {
+    _searchController.clear();
     setState(() {
       _selectedProvince = province;
       _query = '';
@@ -139,16 +149,14 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
   }
 
   void _clearSelectedProvince() {
+    _searchController.clear();
     setState(() {
       _selectedProvince = null;
       _query = '';
     });
   }
 
-  String _displayNameFor({
-    required String province,
-    required String district,
-  }) {
+  String _displayNameFor({required String province, required String district}) {
     return TurkeyLocationSelection(
       province: province,
       district: district,
@@ -162,7 +170,9 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(selectedProvince == null ? 'İl Seçimi' : selectedProvince.name),
+        title: Text(
+          selectedProvince == null ? 'İl Seçimi' : selectedProvince.name,
+        ),
         leading: selectedProvince == null
             ? null
             : IconButton(
@@ -176,6 +186,7 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
             child: TextField(
+              controller: _searchController,
               decoration: InputDecoration(
                 hintText: selectedProvince == null ? 'İl ara' : 'İlçe ara',
                 prefixIcon: const Icon(Icons.search),
@@ -199,7 +210,9 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
                     onFavoritePlaceSelected: (displayName) {
                       Navigator.of(context).pop(displayName);
                     },
-                    onFavoritePressed: _toggleFavoriteCity,
+                    onFavoritePressed: widget.allowFavoriteEditing
+                        ? _toggleFavoriteCity
+                        : null,
                     onProvinceSelected: _selectProvince,
                   )
                 : _DistrictList(
@@ -212,7 +225,9 @@ class _CitySelectionScreenState extends State<CitySelectionScreen> {
                     onDistrictSelected: (displayName) {
                       Navigator.of(context).pop(displayName);
                     },
-                    onFavoritePressed: _toggleFavoriteCity,
+                    onFavoritePressed: widget.allowFavoriteEditing
+                        ? _toggleFavoriteCity
+                        : null,
                   ),
           ),
         ],
@@ -237,7 +252,7 @@ class _ProvinceList extends StatelessWidget {
   final TurkeyLocationSelection? currentLocation;
   final ColorScheme colorScheme;
   final ValueChanged<String> onFavoritePlaceSelected;
-  final ValueChanged<String> onFavoritePressed;
+  final ValueChanged<String>? onFavoritePressed;
   final ValueChanged<TurkeyProvince> onProvinceSelected;
 
   @override
@@ -257,7 +272,8 @@ class _ProvinceList extends StatelessWidget {
           for (final favoritePlace in favoritePlaces)
             _FavoritePlaceTile(
               location: favoritePlace,
-              selected: favoritePlace.displayName == currentLocation?.displayName,
+              selected:
+                  favoritePlace.displayName == currentLocation?.displayName,
               colorScheme: colorScheme,
               onTap: onFavoritePlaceSelected,
               onFavoritePressed: onFavoritePressed,
@@ -299,12 +315,10 @@ class _DistrictList extends StatelessWidget {
   final TurkeyLocationSelection? currentLocation;
   final Set<String> favoriteCities;
   final ColorScheme colorScheme;
-  final String Function({
-    required String province,
-    required String district,
-  }) displayNameFor;
+  final String Function({required String province, required String district})
+  displayNameFor;
   final ValueChanged<String> onDistrictSelected;
-  final ValueChanged<String> onFavoritePressed;
+  final ValueChanged<String>? onFavoritePressed;
 
   @override
   Widget build(BuildContext context) {
@@ -320,10 +334,9 @@ class _DistrictList extends StatelessWidget {
             province: province.name,
             district: district,
             currentLocation: currentLocation,
-            favorite: favoriteCities.contains(displayNameFor(
-              province: province.name,
-              district: district,
-            )),
+            favorite: favoriteCities.contains(
+              displayNameFor(province: province.name, district: district),
+            ),
             colorScheme: colorScheme,
             displayNameFor: displayNameFor,
             onTap: onDistrictSelected,
@@ -347,7 +360,7 @@ class _FavoritePlaceTile extends StatelessWidget {
   final bool selected;
   final ColorScheme colorScheme;
   final ValueChanged<String> onTap;
-  final ValueChanged<String> onFavoritePressed;
+  final ValueChanged<String>? onFavoritePressed;
 
   @override
   Widget build(BuildContext context) {
@@ -359,22 +372,15 @@ class _FavoritePlaceTile extends StatelessWidget {
       selectedTileColor: colorScheme.primaryContainer,
       leading: IconButton(
         tooltip: 'Favorilerden çıkar',
-        onPressed: () => onFavoritePressed(displayName),
-        icon: Icon(
-          Icons.star,
-          color: colorScheme.primary,
-        ),
+        onPressed: onFavoritePressed == null
+            ? null
+            : () => onFavoritePressed!(displayName),
+        icon: Icon(Icons.star, color: colorScheme.primary),
       ),
       title: Text(displayName),
       trailing: selected
-          ? Icon(
-              Icons.check_circle,
-              color: colorScheme.primary,
-            )
-          : Icon(
-              Icons.radio_button_unchecked,
-              color: colorScheme.outline,
-            ),
+          ? Icon(Icons.check_circle, color: colorScheme.primary)
+          : Icon(Icons.radio_button_unchecked, color: colorScheme.outline),
       onTap: () => onTap(displayName),
     );
   }
@@ -389,10 +395,7 @@ class _SectionTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
-      child: Text(
-        title,
-        style: Theme.of(context).textTheme.titleSmall,
-      ),
+      child: Text(title, style: Theme.of(context).textTheme.titleSmall),
     );
   }
 }
@@ -414,12 +417,10 @@ class _DistrictTile extends StatelessWidget {
   final TurkeyLocationSelection? currentLocation;
   final bool favorite;
   final ColorScheme colorScheme;
-  final String Function({
-    required String province,
-    required String district,
-  }) displayNameFor;
+  final String Function({required String province, required String district})
+  displayNameFor;
   final ValueChanged<String> onTap;
-  final ValueChanged<String> onFavoritePressed;
+  final ValueChanged<String>? onFavoritePressed;
 
   @override
   Widget build(BuildContext context) {
@@ -432,7 +433,9 @@ class _DistrictTile extends StatelessWidget {
       selectedTileColor: colorScheme.primaryContainer,
       leading: IconButton(
         tooltip: favorite ? 'Favorilerden çıkar' : 'Favorilere ekle',
-        onPressed: () => onFavoritePressed(displayName),
+        onPressed: onFavoritePressed == null
+            ? null
+            : () => onFavoritePressed!(displayName),
         icon: Icon(
           favorite ? Icons.star : Icons.star_border,
           color: favorite ? colorScheme.primary : colorScheme.outline,
@@ -440,14 +443,8 @@ class _DistrictTile extends StatelessWidget {
       ),
       title: Text(district),
       trailing: selected
-          ? Icon(
-              Icons.check_circle,
-              color: colorScheme.primary,
-            )
-          : Icon(
-              Icons.radio_button_unchecked,
-              color: colorScheme.outline,
-            ),
+          ? Icon(Icons.check_circle, color: colorScheme.primary)
+          : Icon(Icons.radio_button_unchecked, color: colorScheme.outline),
       onTap: () => onTap(displayName),
     );
   }

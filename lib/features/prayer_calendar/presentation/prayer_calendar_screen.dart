@@ -1,13 +1,11 @@
+import '../../../data/services/prayer_time_zone.dart';
 import 'package:flutter/material.dart';
 
 import '../../../data/models/daily_prayer_times.dart';
 import '../../../data/repositories/api_prayer_times_repository.dart';
 
 class PrayerCalendarScreen extends StatefulWidget {
-  const PrayerCalendarScreen({
-    super.key,
-    required this.city,
-  });
+  const PrayerCalendarScreen({super.key, required this.city});
 
   final String city;
 
@@ -25,7 +23,7 @@ class _PrayerCalendarScreenState extends State<PrayerCalendarScreen> {
     super.initState();
     _calendarFuture = _repository.getThirtyDayPrayerTimes(
       city: widget.city,
-      startDate: DateTime.now(),
+      startDate: prayerDayAt(DateTime.now()),
     );
   }
 
@@ -96,10 +94,7 @@ class _PrayerCalendarScreenState extends State<PrayerCalendarScreen> {
 }
 
 class _CalendarHeader extends StatelessWidget {
-  const _CalendarHeader({
-    required this.city,
-    required this.monthText,
-  });
+  const _CalendarHeader({required this.city, required this.monthText});
 
   final String city;
   final String monthText;
@@ -142,30 +137,12 @@ class _PrayerCalendarCard extends StatelessWidget {
               style: textTheme.titleMedium,
             ),
             const SizedBox(height: 12),
-            _PrayerTimeLine(
-              label: 'İmsak',
-              time: _timeFor('İmsak'),
-            ),
-            _PrayerTimeLine(
-              label: 'Güneş',
-              time: _timeFor('Güneş'),
-            ),
-            _PrayerTimeLine(
-              label: 'Öğle',
-              time: _timeFor('Öğle'),
-            ),
-            _PrayerTimeLine(
-              label: 'İkindi',
-              time: _timeFor('İkindi'),
-            ),
-            _PrayerTimeLine(
-              label: 'Akşam',
-              time: _timeFor('Akşam'),
-            ),
-            _PrayerTimeLine(
-              label: 'Yatsı',
-              time: _timeFor('Yatsı'),
-            ),
+            _PrayerTimeLine(label: 'İmsak', time: _timeFor('İmsak')),
+            _PrayerTimeLine(label: 'Güneş', time: _timeFor('Güneş')),
+            _PrayerTimeLine(label: 'Öğle', time: _timeFor('Öğle')),
+            _PrayerTimeLine(label: 'İkindi', time: _timeFor('İkindi')),
+            _PrayerTimeLine(label: 'Akşam', time: _timeFor('Akşam')),
+            _PrayerTimeLine(label: 'Yatsı', time: _timeFor('Yatsı')),
           ],
         ),
       ),
@@ -184,10 +161,7 @@ class _PrayerCalendarCard extends StatelessWidget {
 }
 
 class _PrayerTimeLine extends StatelessWidget {
-  const _PrayerTimeLine({
-    required this.label,
-    required this.time,
-  });
+  const _PrayerTimeLine({required this.label, required this.time});
 
   final String label;
   final String time;

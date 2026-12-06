@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'core/theme/app_theme.dart';
@@ -22,6 +24,23 @@ class EzanVaktiApp extends StatelessWidget {
           locale: const Locale('tr', 'TR'),
           supportedLocales: const [Locale('tr', 'TR')],
           localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          builder: (context, child) {
+            if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+              return child!;
+            }
+
+            final isDark = Theme.of(context).brightness == Brightness.dark;
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              value: SystemUiOverlayStyle(
+                // The themed Flutter surface already extends behind the bar.
+                systemNavigationBarContrastEnforced: false,
+                systemNavigationBarIconBrightness: isDark
+                    ? Brightness.light
+                    : Brightness.dark,
+              ),
+              child: child!,
+            );
+          },
           home: const PrayerTimesHomeScreen(),
         );
       },

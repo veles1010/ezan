@@ -1,3 +1,4 @@
+import '../../../data/services/prayer_time_zone.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -7,7 +8,6 @@ import '../../../core/widgets/banner_ad_widget.dart';
 import '../../../data/models/daily_prayer_times.dart';
 import '../../../data/models/prayer_time.dart';
 import '../../../data/repositories/api_prayer_times_repository.dart';
-import '../../../data/repositories/mock_prayer_times_repository.dart';
 import '../../../data/repositories/prayer_times_repository.dart';
 import '../../../data/services/home_screen_widget_service.dart';
 import '../../../data/services/location_service.dart';
@@ -21,10 +21,25 @@ import '../../prayer_calendar/presentation/prayer_calendar_screen.dart';
 import '../../qibla/presentation/qibla_screen.dart';
 import '../../ramadan/presentation/ramadan_screen.dart';
 import '../../settings/presentation/settings_screen.dart';
+import 'widgets/location_confirmation.dart';
 import 'widgets/prayer_time_card.dart';
+import 'widgets/prayer_notification_sheet.dart';
 
 class PrayerTimesHomeScreen extends StatefulWidget {
-  const PrayerTimesHomeScreen({super.key});
+  const PrayerTimesHomeScreen({
+    super.key,
+    this.repository,
+    this.locationService,
+    this.widgetService,
+    this.notificationService,
+    this.now = DateTime.now,
+  });
+
+  final PrayerTimesRepository? repository;
+  final LocationService? locationService;
+  final HomeScreenWidgetService? widgetService;
+  final NotificationService? notificationService;
+  final DateTime Function() now;
 
   @override
   State<PrayerTimesHomeScreen> createState() => _PrayerTimesHomeScreenState();
@@ -32,21 +47,30 @@ class PrayerTimesHomeScreen extends StatefulWidget {
 
 class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
     with WidgetsBindingObserver {
-  final PrayerTimesRepository _repository = ApiPrayerTimesRepository();
-  final PrayerTimesRepository _fallbackRepository = MockPrayerTimesRepository();
+  late final PrayerTimesRepository _repository =
+      widget.repository ?? ApiPrayerTimesRepository();
   final SelectedCityService _selectedCityService = SelectedCityService();
-  final LocationService _locationService = LocationService();
+  late final LocationService _locationService =
+      widget.locationService ?? LocationService();
   final NotificationSettingsService _notificationSettingsService =
       NotificationSettingsService();
-  final NotificationService _notificationService = NotificationService.instance;
-  final HomeScreenWidgetService _homeScreenWidgetService =
-      HomeScreenWidgetService();
+  late final NotificationService _notificationService =
+      widget.notificationService ?? NotificationService.instance;
+  late final HomeScreenWidgetService _homeScreenWidgetService =
+      widget.widgetService ?? HomeScreenWidgetService();
 
   DailyPrayerTimes? _dailyPrayerTimes;
   String? _selectedCity;
   String? _errorText;
   bool _isLoading = true;
+  bool _locationInProgress = false;
+  bool? _notificationsAllowed;
+  bool _notificationEditorOpen = false;
   Timer? _countdownTimer;
+  final _adjacentDays = <DateTime, DailyPrayerTimes>{};
+  final _requestedDays = <DateTime>{};
+  final _failedDays = <DateTime>{};
+  int _scheduleGeneration = 0;
   NotificationSettings _notificationSettings = NotificationSettings.defaults;
 
   List<String> get _availableCities => _repository.availableCities;
@@ -57,6 +81,7 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
     WidgetsBinding.instance.addObserver(this);
     _startCountdownTimer();
     _loadInitialData();
+    unawaited(_refreshNotificationPermission());
   }
 
   @override
@@ -69,19 +94,96 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
-      setState(() {});
+      _requestedDays.removeAll(_failedDays);
+      _failedDays.clear();
+      _refreshPrayerDisplay();
+      unawaited(_refreshNotificationPermission());
     }
   }
 
   void _startCountdownTimer() {
     _countdownTimer?.cancel();
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted || _dailyPrayerTimes == null) {
+    const minute = Duration.microsecondsPerMinute;
+    final now = prayerLocalTime(widget.now());
+    final elapsed = now.microsecondsSinceEpoch % minute;
+    var delay = Duration(microseconds: minute - elapsed);
+    final schedule = _dailyPrayerTimes;
+    final target = schedule == null ? null : _findNextPrayerInfo(schedule, now);
+    if (target != null) {
+      final finalMinute = target.dateTime.subtract(const Duration(seconds: 59));
+      final boundary = finalMinute.difference(now);
+      if (boundary > Duration.zero && boundary < delay) delay = boundary;
+    }
+    _countdownTimer = Timer(delay, _refreshPrayerDisplay);
+  }
+
+  void _refreshPrayerDisplay() {
+    if (!mounted) return;
+    if (_dailyPrayerTimes != null && !_isLoading) {
+      _syncDisplayDays();
+      setState(() {});
+    }
+    _startCountdownTimer();
+  }
+
+  DateTime _day(DateTime date, [int offset = 0]) =>
+      prayerCivilDay(date, offset);
+
+  void _syncDisplayDays() {
+    final schedule = _dailyPrayerTimes;
+    if (schedule == null || _isLoading) return;
+    final now = prayerLocalTime(widget.now());
+    final today = _day(now);
+    if (_day(schedule.date) != today) {
+      final current = _adjacentDays.remove(today);
+      if (current == null) {
+        unawaited(_fetchDisplayDay(today, schedule.city));
         return;
       }
+      _adjacentDays[_day(schedule.date)] = schedule;
+      _dailyPrayerTimes = current;
+      unawaited(
+        _homeScreenWidgetService.updatePrayerTimesWidgetFromSelectedCity(),
+      );
+      unawaited(_applyNotificationSettings(current, _notificationSettings));
+    }
 
+    final prayers = _dailyPrayerTimes!.prayerTimes;
+    if (prayers.isEmpty) return;
+    final previous = _day(today, -1);
+    final tomorrow = _day(today, 1);
+    _adjacentDays.removeWhere(
+      (date, _) => date != previous && date != tomorrow,
+    );
+    _requestedDays.removeWhere(
+      (date) => date.isBefore(previous) || date.isAfter(tomorrow),
+    );
+    if (now.isBefore(prayers.first.dateTimeOn(today))) {
+      unawaited(_fetchDisplayDay(previous, schedule.city));
+    }
+    // Load tomorrow before the last prayer passes so the rollover is immediate.
+    final penultimate = prayers[prayers.length > 1 ? prayers.length - 2 : 0];
+    if (!now.isBefore(penultimate.dateTimeOn(today))) {
+      unawaited(_fetchDisplayDay(tomorrow, schedule.city));
+    }
+  }
+
+  Future<void> _fetchDisplayDay(DateTime day, String city) async {
+    if (_adjacentDays.containsKey(day) || !_requestedDays.add(day)) return;
+    final generation = _scheduleGeneration;
+    try {
+      final result = await _repository.getDailyPrayerTimes(
+        city: city,
+        date: day,
+      );
+      if (!mounted || generation != _scheduleGeneration) return;
+      _adjacentDays[day] = result;
+      _syncDisplayDays();
+      _startCountdownTimer();
       setState(() {});
-    });
+    } catch (_) {
+      if (mounted && generation == _scheduleGeneration) _failedDays.add(day);
+    }
   }
 
   Future<void> _loadInitialData() async {
@@ -92,8 +194,8 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
       final city = hasStoredCity
           ? storedCity
           : (_availableCities.contains('İstanbul')
-              ? 'İstanbul'
-              : _availableCities.first);
+                ? 'İstanbul'
+                : _availableCities.first);
       await _loadCity(city: city, persistCity: !hasStoredCity);
     } catch (error, stackTrace) {
       debugPrint('İlk veriler yüklenirken hata: $error');
@@ -112,41 +214,46 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
     required String city,
     bool persistCity = true,
   }) async {
+    if (!mounted) {
+      return;
+    }
+    _scheduleGeneration++;
+    _adjacentDays.clear();
+    _requestedDays.clear();
+    _failedDays.clear();
     setState(() {
       _isLoading = true;
       _errorText = null;
     });
 
     try {
-      final date = DateTime.now();
-      late final DailyPrayerTimes dailyPrayerTimes;
-
-      try {
-        dailyPrayerTimes = await _repository.getDailyPrayerTimes(
-          city: city,
-          date: date,
-        );
-      } catch (apiError, stackTrace) {
-        debugPrint('API verisi alinamadi, mock veriye geciliyor: $apiError');
-        debugPrintStack(stackTrace: stackTrace);
-        dailyPrayerTimes = await _fallbackRepository.getDailyPrayerTimes(
-          city: city,
-          date: date,
-        );
-      }
-
       if (persistCity) {
+        final previousCity = await _selectedCityService.readSelectedCity();
         await _selectedCityService.saveSelectedCity(city);
+        if (previousCity != null && previousCity != city) {
+          await _notificationService.cancelPrayerReminders();
+        }
       }
+      final date = prayerDayAt(widget.now());
       unawaited(
         _homeScreenWidgetService.updatePrayerTimesWidgetFromSelectedCity(),
       );
+      final dailyPrayerTimes = await _repository.getDailyPrayerTimes(
+        city: city,
+        date: date,
+      );
+
+      if (!mounted) return;
+      if (date != prayerDayAt(widget.now())) {
+        await _loadCity(city: city, persistCity: false);
+        return;
+      }
 
       var notificationSettings = _notificationSettings;
       NotificationScheduleResult? notificationScheduleResult;
       try {
-        notificationSettings =
-            await _notificationSettingsService.readSettings();
+        notificationSettings = await _notificationSettingsService
+            .readSettings();
         notificationScheduleResult = await _applyNotificationSettings(
           dailyPrayerTimes,
           notificationSettings,
@@ -166,6 +273,8 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
         _notificationSettings = notificationSettings;
         _isLoading = false;
       });
+      _syncDisplayDays();
+      _startCountdownTimer();
       _showExactAlarmPermissionMessageIfNeeded(notificationScheduleResult);
     } catch (error, stackTrace) {
       debugPrint('Şehir verisi yüklenirken hata: $error');
@@ -174,6 +283,8 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
         return;
       }
       setState(() {
+        _selectedCity = city;
+        _dailyPrayerTimes = null;
         _errorText = error.toString();
         _isLoading = false;
       });
@@ -200,17 +311,18 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
       return;
     }
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _openCitySelection() async {
+    if (LocationService.usesApproximateAndroidLocation && _isLoading) {
+      return;
+    }
     final selectedCity = await Navigator.of(context).push<String>(
       MaterialPageRoute<String>(
-        builder: (_) => CitySelectionScreen(
-          currentCity: _selectedCity,
-        ),
+        builder: (_) => CitySelectionScreen(currentCity: _selectedCity),
       ),
     );
 
@@ -222,62 +334,139 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
   }
 
   Future<void> _goToCurrentLocation() async {
+    final isAndroid = LocationService.usesApproximateAndroidLocation;
+    if (isAndroid && (_locationInProgress || _isLoading)) {
+      return;
+    }
+    if (isAndroid) {
+      setState(() => _locationInProgress = true);
+    }
     try {
       final location = await _locationService.getCurrentLocation();
-      final locationSelection =
-          await _locationService.getLocationSelectionFromCoordinates(
-        location,
-      );
-      if (locationSelection == null) {
-        debugPrint('Konumdan il/ilçe bulunamadı, mevcut seçim korunuyor.');
+      if (!mounted) {
         return;
       }
-
-      await _loadCity(city: locationSelection.displayName);
-    } catch (error, stackTrace) {
-      debugPrint('Konumdan sehir alinamadi: $error');
-      debugPrintStack(stackTrace: stackTrace);
+      final locationSelection = await _locationService
+          .getLocationSelectionFromCoordinates(location);
+      if (!mounted ||
+          (isAndroid &&
+              (_isLoading || ModalRoute.of(context)?.isCurrent == false))) {
+        return;
+      }
+      if (isAndroid) {
+        final confirmedCity = await confirmLocationSuggestion(
+          context,
+          suggestion: locationSelection,
+          currentCity: _selectedCity,
+        );
+        if (confirmedCity != null && confirmedCity != _selectedCity) {
+          await _loadCity(city: confirmedCity);
+        }
+      } else if (locationSelection != null) {
+        await _loadCity(city: locationSelection.displayName);
+      } else {
+        debugPrint('Konumdan il/ilçe bulunamadı, mevcut seçim korunuyor.');
+      }
+    } catch (error) {
       if (!mounted) {
         return;
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.toString())),
+        SnackBar(
+          content: Text(
+            error is LocationServiceException
+                ? error.message
+                : 'Konum alınamadı.',
+          ),
+          action: isAndroid
+              ? SnackBarAction(label: 'Elle seç', onPressed: _openCitySelection)
+              : null,
+        ),
       );
+    } finally {
+      if (isAndroid && mounted) {
+        setState(() => _locationInProgress = false);
+      }
+    }
+  }
+
+  Future<void> _refreshNotificationPermission() async {
+    final allowed = await _notificationService.notificationsAllowed();
+    if (mounted && allowed != _notificationsAllowed) {
+      setState(() => _notificationsAllowed = allowed);
+    }
+  }
+
+  Future<void> _savePrayerNotification(
+    String name,
+    PrayerNotificationSetting setting,
+  ) async {
+    await _notificationSettingsService.savePrayerSetting(name, setting);
+    final current = await _notificationSettingsService.readSettings();
+    if (mounted) setState(() => _notificationSettings = current);
+    final result = await _notificationService.schedulePrayerSetting(
+      _dailyPrayerTimes,
+      name,
+      setting,
+    );
+    _showExactAlarmPermissionMessageIfNeeded(result);
+    if (result.failed) throw StateError('Bildirim planlanamadı.');
+  }
+
+  Future<void> _editPrayerNotification(PrayerTime prayer) async {
+    if (_notificationEditorOpen) return;
+    _notificationEditorOpen = true;
+    try {
+      await _refreshNotificationPermission();
+      if (!mounted) return;
+      await showPrayerNotificationSheet(
+        context: context,
+        prayerName: prayer.name,
+        time: prayer.formattedTime,
+        setting:
+            _notificationSettings.prayerSettings[prayer.name] ??
+            NotificationSettings.defaultPrayerSetting,
+        notificationsAllowed: _notificationsAllowed,
+        onSave: (setting) => _savePrayerNotification(prayer.name, setting),
+      );
+    } finally {
+      _notificationEditorOpen = false;
     }
   }
 
   Future<void> _openSettings() async {
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsScreen(
+          prayerTimes: _dailyPrayerTimes?.prayerTimes ?? [],
+          notificationService: _notificationService,
+          onSavePrayer: _savePrayerNotification,
+        ),
+      ),
     );
-
-    final dailyPrayerTimes = _dailyPrayerTimes;
-    if (dailyPrayerTimes == null) {
-      return;
-    }
-
-    final notificationSettings =
-        await _notificationSettingsService.readSettings();
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      _notificationSettings = notificationSettings;
-    });
+    final settings = await _notificationSettingsService.readSettings();
+    if (mounted) setState(() => _notificationSettings = settings);
   }
 
   Future<void> _openQibla() async {
+    final isAndroid = LocationService.usesApproximateAndroidLocation;
+    if (isAndroid && _isLoading) {
+      return;
+    }
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(builder: (_) => const QiblaScreen()),
+      MaterialPageRoute<void>(
+        builder: (_) => QiblaScreen(
+          onLocationChanged: isAndroid ? (city) => _loadCity(city: city) : null,
+        ),
+      ),
     );
   }
 
   Future<void> _openFriday() async {
     final dailyPrayerTimes = _dailyPrayerTimes;
-    if (dailyPrayerTimes == null) {
+    if (dailyPrayerTimes == null ||
+        _day(dailyPrayerTimes.date) != prayerDayAt(widget.now())) {
       return;
     }
 
@@ -287,8 +476,8 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
       ),
     );
 
-    final notificationSettings =
-        await _notificationSettingsService.readSettings();
+    final notificationSettings = await _notificationSettingsService
+        .readSettings();
     if (!mounted) {
       return;
     }
@@ -305,9 +494,7 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
     }
 
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => PrayerCalendarScreen(city: city),
-      ),
+      MaterialPageRoute<void>(builder: (_) => PrayerCalendarScreen(city: city)),
     );
   }
 
@@ -318,23 +505,20 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
     }
 
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => RamadanScreen(city: city),
-      ),
+      MaterialPageRoute<void>(builder: (_) => RamadanScreen(city: city)),
     );
   }
 
   Future<void> _shareTodayPrayerTimes() async {
     final dailyPrayerTimes = _dailyPrayerTimes;
-    if (dailyPrayerTimes == null) {
+    if (dailyPrayerTimes == null ||
+        _day(dailyPrayerTimes.date) != prayerDayAt(widget.now())) {
       if (!mounted) {
         return;
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Paylaşılacak namaz vakti bulunamadı.'),
-        ),
+        const SnackBar(content: Text('Paylaşılacak namaz vakti bulunamadı.')),
       );
       return;
     }
@@ -402,18 +586,39 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final dailyPrayerTimes = _dailyPrayerTimes;
-    final appBarDate = dailyPrayerTimes?.date ?? DateTime.now();
+    final schedule = _dailyPrayerTimes;
+    final now = prayerLocalTime(widget.now());
+    final isCurrentDay = schedule != null && _day(schedule.date) == _day(now);
+    final period = schedule == null ? null : _findNextPrayerInfo(schedule, now);
+    final nextPrayerIsTomorrow =
+        period != null && _day(period.dateTime) != _day(now);
+    final scaler = MediaQuery.textScalerOf(context);
+    final textTheme = Theme.of(context).textTheme;
 
+    final titleStyle = textTheme.titleLarge?.copyWith(
+      fontWeight: FontWeight.w800,
+    );
+    final titleWidth =
+        MediaQuery.sizeOf(context).width -
+        MediaQuery.paddingOf(context).horizontal -
+        80;
+    final titleHeight = _measureText(
+      'Ezan Zamanı',
+      titleStyle,
+      scaler,
+      Directionality.of(context),
+      maxWidth: titleWidth,
+    ).height;
     return Scaffold(
       appBar: AppBar(
-        toolbarHeight: 96,
-        titleSpacing: 16,
+        toolbarHeight: (titleHeight + 16).clamp(56, double.infinity).toDouble(),
         centerTitle: false,
-        title: _HomeAppBarTitle(
-          dateText: _formatAppBarDate(appBarDate),
-          hijriDateText: dailyPrayerTimes?.hijriDateText,
+        title: Text(
+          'Ezan Zamanı',
+          textScaler: scaler,
+          style: titleStyle,
+          softWrap: true,
+          overflow: TextOverflow.visible,
         ),
         actions: [
           IconButton(
@@ -425,133 +630,133 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
       ),
       body: Column(
         children: [
-          _QuickActionMenu(
-            onCitySelectionPressed: _openCitySelection,
-            onCurrentLocationPressed: _goToCurrentLocation,
-            onQiblaPressed: _openQibla,
-            onPrayerCalendarPressed: _openPrayerCalendar,
-            onFridayPressed: _openFriday,
-            onRamadanPressed: _openRamadan,
-            onSharePressed: _shareTodayPrayerTimes,
-          ),
           Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final isCompact = constraints.maxHeight < 560;
-                return Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    isCompact ? 10 : 16,
-                    16,
-                    isCompact ? 8 : 12,
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                children: [
+                  _QuickActionMenu(
+                    onCitySelectionPressed: _openCitySelection,
+                    onCurrentLocationPressed: _locationInProgress
+                        ? null
+                        : _goToCurrentLocation,
+                    locationInProgress: _locationInProgress,
+                    onQiblaPressed: _openQibla,
+                    onPrayerCalendarPressed: _openPrayerCalendar,
+                    onFridayPressed: _openFriday,
+                    onRamadanPressed: _openRamadan,
+                    onSharePressed: _shareTodayPrayerTimes,
                   ),
-                  child: _buildContent(
-                    theme,
-                    dailyPrayerTimes,
-                    compact: isCompact,
-                  ),
-                );
-              },
+                  const SizedBox(height: 10),
+                  if (_isLoading)
+                    const Center(child: CircularProgressIndicator())
+                  else if (!isCurrentDay || _errorText != null) ...[
+                    _HeaderCard(
+                      city: _selectedCity ?? 'Ezan Zamanı',
+                      date: _formatHomeDate(now),
+                      hijriDate: null,
+                      nextPrayer: null,
+                      nextPrayerIsTomorrow: false,
+                      remaining: null,
+                      progress: null,
+                    ),
+                    const Text(
+                      'Namaz vakitleri alınamadı. İnternet bağlantınızı kontrol edip tekrar deneyiniz.',
+                    ),
+                    if (_selectedCity case final city?)
+                      TextButton(
+                        onPressed: () {
+                          if (!_isLoading) {
+                            _loadCity(city: city, persistCity: false);
+                          }
+                        },
+                        child: const Text('Tekrar dene'),
+                      ),
+                    _PrayerGrid(
+                      prayers: [
+                        for (final name in NotificationSettings.prayerNames)
+                          PrayerTime(name: name, hour: 0, minute: 0),
+                      ],
+                      unavailable: true,
+                      nextPrayer: null,
+                      settings: _notificationSettings,
+                      notificationsAllowed: _notificationsAllowed,
+                      onPrayerTap: (_) {},
+                    ),
+                  ] else ...[
+                    _HeaderCard(
+                      city: schedule.city,
+                      date: _formatHomeDate(now),
+                      hijriDate: isCurrentDay ? schedule.hijriDateText : null,
+                      nextPrayer: period?.prayerTime,
+                      nextPrayerIsTomorrow: nextPrayerIsTomorrow,
+                      remaining: period?.dateTime.difference(now),
+                      progress: period?.progressAt(
+                        now.subtract(
+                          Duration(
+                            seconds: now.second,
+                            milliseconds: now.millisecond,
+                            microseconds: now.microsecond,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      'Günlük Namaz Vakitleri',
+                      style: textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    if (isCurrentDay)
+                      _PrayerGrid(
+                        prayers: schedule.prayerTimes,
+                        nextPrayer: nextPrayerIsTomorrow
+                            ? null
+                            : period?.prayerTime.name,
+                        settings: _notificationSettings,
+                        notificationsAllowed: _notificationsAllowed,
+                        onPrayerTap: _editPrayerNotification,
+                      )
+                    else
+                      const Text('Bugünün vakitleri henüz kullanılamıyor.'),
+                  ],
+                ],
+              ),
             ),
           ),
-          const BannerAdWidget(),
+          const SafeArea(top: false, child: BannerAdWidget()),
         ],
       ),
     );
   }
 
-  Widget _buildContent(
-    ThemeData theme,
-    DailyPrayerTimes? dailyPrayerTimes, {
-    required bool compact,
-  }) {
-    if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
-    }
+  _NextPrayerInfo? _findNextPrayerInfo(
+    DailyPrayerTimes schedule,
+    DateTime now,
+  ) {
+    if (_day(schedule.date) != _day(now)) return null;
+    final yesterday = _adjacentDays[_day(now, -1)];
+    DateTime? previous = yesterday == null || yesterday.prayerTimes.isEmpty
+        ? null
+        : yesterday.prayerTimes.last.dateTimeOn(yesterday.date);
 
-    if (_errorText != null) {
-      return Center(child: Text('Hata detayı: $_errorText'));
-    }
-
-    if (dailyPrayerTimes == null) {
-      return const Center(child: Text('Gösterilecek veri bulunamadı.'));
-    }
-
-    final nextPrayerInfo = _findNextPrayerInfo(dailyPrayerTimes);
-    final nextPrayer = nextPrayerInfo?.prayerTime;
-
-    return ListView(
-      padding: EdgeInsets.only(bottom: compact ? 10 : 14),
-      children: [
-        _HeaderCard(
-          city: dailyPrayerTimes.city,
-          nextPrayerText: nextPrayer == null
-              ? 'Bugün için vakit bulunamadı'
-              : '${nextPrayer.name} - ${nextPrayer.formattedTime}',
-          remainingTimeText: nextPrayerInfo == null
-              ? 'Vakit bulunamadı'
-              : _formatRemainingTime(nextPrayerInfo.dateTime),
-          compact: compact,
-        ),
-        SizedBox(height: compact ? 10 : 16),
-        Text(
-          'Günlük Namaz Vakitleri',
-          style: theme.textTheme.titleMedium,
-        ),
-        SizedBox(height: compact ? 6 : 10),
-        for (var index = 0;
-            index < dailyPrayerTimes.prayerTimes.length;
-            index++) ...[
-          PrayerTimeCard(
-            prayerTime: dailyPrayerTimes.prayerTimes[index],
-            isNextPrayer:
-                dailyPrayerTimes.prayerTimes[index].name == nextPrayer?.name,
-            compact: compact,
-          ),
-          if (index < dailyPrayerTimes.prayerTimes.length - 1)
-            SizedBox(height: compact ? 6 : 10),
-        ],
-      ],
-    );
-  }
-
-  _NextPrayerInfo? _findNextPrayerInfo(DailyPrayerTimes dailyPrayerTimes) {
-    if (dailyPrayerTimes.prayerTimes.isEmpty) {
-      return null;
-    }
-
-    final now = DateTime.now();
-    for (final prayer in dailyPrayerTimes.prayerTimes) {
-      final prayerDateTime = prayer.dateTimeOn(dailyPrayerTimes.date);
-      if (prayerDateTime.isAfter(now)) {
-        return _NextPrayerInfo(prayerTime: prayer, dateTime: prayerDateTime);
+    for (final prayer in schedule.prayerTimes) {
+      final time = prayer.dateTimeOn(schedule.date);
+      if (time.isAfter(now)) {
+        return _NextPrayerInfo(prayer, time, previous);
       }
+      previous = time;
     }
 
-    final firstPrayer = dailyPrayerTimes.prayerTimes.first;
-    final tomorrow = dailyPrayerTimes.date.add(const Duration(days: 1));
-    return _NextPrayerInfo(
-      prayerTime: firstPrayer,
-      dateTime: firstPrayer.dateTimeOn(tomorrow),
-    );
+    final tomorrow = _adjacentDays[_day(now, 1)];
+    if (tomorrow == null || tomorrow.prayerTimes.isEmpty) return null;
+    final first = tomorrow.prayerTimes.first;
+    return _NextPrayerInfo(first, first.dateTimeOn(tomorrow.date), previous);
   }
 
-  String _formatRemainingTime(DateTime targetDateTime) {
-    final remaining = targetDateTime.difference(DateTime.now());
-    if (remaining.inMinutes < 1) {
-      return 'Namaz vakti geldi';
-    }
-
-    final hours = remaining.inHours;
-    final minutes = remaining.inMinutes.remainder(60);
-    if (hours > 0) {
-      return '$hours saat $minutes dakika';
-    }
-
-    return '$minutes dakika';
-  }
-
-  String _formatAppBarDate(DateTime date) {
+  String _formatHomeDate(DateTime date) {
     const weekdays = <String>[
       'Pazartesi',
       'Salı',
@@ -578,7 +783,7 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
 
     final weekday = weekdays[date.weekday - 1];
     final month = months[date.month - 1];
-    return '${date.day} $month $weekday';
+    return '${date.day} $month ${date.year} $weekday';
   }
 
   String _formatDate(DateTime date) {
@@ -610,81 +815,21 @@ class _PrayerTimesHomeScreenState extends State<PrayerTimesHomeScreen>
     final month = months[date.month - 1];
     return '$weekday, ${date.day} $month ${date.year}';
   }
-
 }
 
 class _NextPrayerInfo {
-  const _NextPrayerInfo({
-    required this.prayerTime,
-    required this.dateTime,
-  });
+  const _NextPrayerInfo(this.prayerTime, this.dateTime, this.previous);
 
   final PrayerTime prayerTime;
   final DateTime dateTime;
-}
+  final DateTime? previous;
 
-class _HomeAppBarTitle extends StatelessWidget {
-  const _HomeAppBarTitle({
-    required this.dateText,
-    required this.hijriDateText,
-  });
-
-  final String dateText;
-  final String? hijriDateText;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    return Row(
-      children: [
-        Expanded(
-          flex: 5,
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerLeft,
-            child: Text(
-              'Ezan Zamanı',
-              maxLines: 1,
-              style: textTheme.headlineLarge?.copyWith(
-                color: colorScheme.onSurface,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 14),
-        Flexible(
-          flex: 4,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                dateText,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textTheme.bodyMedium?.copyWith(
-                  color: colorScheme.onSurface,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                hijriDateText ?? '',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textTheme.bodyMedium?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
+  double? progressAt(DateTime now) {
+    final start = previous;
+    if (start == null || !dateTime.isAfter(start)) return null;
+    final elapsed = now.difference(start).inMilliseconds;
+    final interval = dateTime.difference(start).inMilliseconds;
+    return (elapsed / interval).clamp(0, 1).toDouble();
   }
 }
 
@@ -692,6 +837,7 @@ class _QuickActionMenu extends StatelessWidget {
   const _QuickActionMenu({
     required this.onCitySelectionPressed,
     required this.onCurrentLocationPressed,
+    required this.locationInProgress,
     required this.onQiblaPressed,
     required this.onPrayerCalendarPressed,
     required this.onFridayPressed,
@@ -700,7 +846,8 @@ class _QuickActionMenu extends StatelessWidget {
   });
 
   final VoidCallback onCitySelectionPressed;
-  final VoidCallback onCurrentLocationPressed;
+  final VoidCallback? onCurrentLocationPressed;
+  final bool locationInProgress;
   final VoidCallback onQiblaPressed;
   final VoidCallback onPrayerCalendarPressed;
   final VoidCallback onFridayPressed;
@@ -709,69 +856,76 @@ class _QuickActionMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-
-    return Material(
-      color: colorScheme.surface,
-      child: SizedBox(
-        height: 70,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          child: Row(
-            children: [
-              Expanded(
+    final labels = [
+      'Şehir Seç',
+      locationInProgress ? 'Konum aranıyor' : 'Konumum',
+      'Kıble',
+      'Takvim',
+      'Cuma',
+      'Ramazan',
+      'Paylaş',
+    ];
+    final icons = [
+      Icons.location_city,
+      Icons.my_location,
+      Icons.explore,
+      Icons.calendar_month,
+      Icons.event_available,
+      Icons.nightlight_round,
+      Icons.share,
+    ];
+    final actions = [
+      onCitySelectionPressed,
+      onCurrentLocationPressed,
+      onQiblaPressed,
+      onPrayerCalendarPressed,
+      onFridayPressed,
+      onRamadanPressed,
+      onSharePressed,
+    ];
+    final style = Theme.of(
+      context,
+    ).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w600);
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    // A two-word shortcut can wrap at the space without changing its scale.
+    final widths = [
+      for (final label in labels)
+        label.split(' ').fold(48.0, (width, word) {
+          final requiredWidth =
+              _measureText(word, style, scaler, direction).width + 6;
+          return width > requiredWidth ? width : requiredWidth;
+        }),
+    ];
+    final totalWidth = widths.reduce((sum, width) => sum + width);
+    final widest = widths.reduce(
+      (first, second) => first > second ? first : second,
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = constraints.maxWidth;
+        final singleRow = available >= totalWidth;
+        final capacity = (available / widest).floor().clamp(1, labels.length);
+        final rows = (labels.length / capacity).ceil();
+        final columns = (labels.length / rows).ceil();
+        final extra = (available - totalWidth) / labels.length;
+        return Wrap(
+          alignment: WrapAlignment.spaceEvenly,
+          children: [
+            for (var index = 0; index < labels.length; index++)
+              SizedBox(
+                width:
+                    (singleRow ? widths[index] + extra : available / columns) -
+                    .01,
                 child: _QuickActionButton(
-                  label: 'Şehir Seç',
-                  icon: Icons.location_city,
-                  onPressed: onCitySelectionPressed,
+                  label: labels[index],
+                  icon: icons[index],
+                  onPressed: actions[index],
                 ),
               ),
-              Expanded(
-                child: _QuickActionButton(
-                  label: 'Konumum',
-                  icon: Icons.my_location,
-                  onPressed: onCurrentLocationPressed,
-                ),
-              ),
-              Expanded(
-                child: _QuickActionButton(
-                  label: 'Kıble',
-                  icon: Icons.explore,
-                  onPressed: onQiblaPressed,
-                ),
-              ),
-              Expanded(
-                child: _QuickActionButton(
-                  label: 'Takvim',
-                  icon: Icons.calendar_month,
-                  onPressed: onPrayerCalendarPressed,
-                ),
-              ),
-              Expanded(
-                child: _QuickActionButton(
-                  label: 'Cuma',
-                  icon: Icons.event_available,
-                  onPressed: onFridayPressed,
-                ),
-              ),
-              Expanded(
-                child: _QuickActionButton(
-                  label: 'Ramazan',
-                  icon: Icons.nightlight_round,
-                  onPressed: onRamadanPressed,
-                ),
-              ),
-              Expanded(
-                child: _QuickActionButton(
-                  label: 'Paylaş',
-                  icon: Icons.share,
-                  onPressed: onSharePressed,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+          ],
+        );
+      },
     );
   }
 }
@@ -785,39 +939,38 @@ class _QuickActionButton extends StatelessWidget {
 
   final String label;
   final IconData icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: onPressed,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              icon,
-              size: 21,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(height: 3),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                label,
-                maxLines: 1,
-                style: textTheme.labelSmall?.copyWith(
-                  color: colorScheme.onSurface,
-                  fontWeight: FontWeight.w600,
+    return Semantics(
+      button: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onPressed,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 6),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, size: 21, color: colorScheme.onSurfaceVariant),
+                const SizedBox(height: 3),
+                Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: textTheme.labelSmall?.copyWith(
+                    color: colorScheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -827,77 +980,115 @@ class _QuickActionButton extends StatelessWidget {
 class _HeaderCard extends StatelessWidget {
   const _HeaderCard({
     required this.city,
-    required this.nextPrayerText,
-    required this.remainingTimeText,
-    required this.compact,
+    required this.date,
+    required this.hijriDate,
+    required this.nextPrayer,
+    required this.nextPrayerIsTomorrow,
+    required this.remaining,
+    required this.progress,
   });
 
   final String city;
-  final String nextPrayerText;
-  final String remainingTimeText;
-  final bool compact;
+  final String date;
+  final String? hijriDate;
+  final PrayerTime? nextPrayer;
+  final bool nextPrayerIsTomorrow;
+  final Duration? remaining;
+  final double? progress;
+
+  String? get remainingLabel {
+    final time = remaining;
+    if (time == null || time <= Duration.zero) return null;
+    if (time.inMinutes == 0) return '1 dakikadan az';
+    final minutes = time.inMinutes.remainder(60);
+    if (time.inHours == 0) return '$minutes dakika';
+    if (minutes == 0) return '${time.inHours} saat';
+    return '${time.inHours} saat $minutes dakika';
+  }
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    return SizedBox(
-      width: double.infinity,
-      child: Card(
-        color: colorScheme.primaryContainer,
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: compact ? 8 : 10,
-          ),
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final prayer = nextPrayer;
+    final countdown = remainingLabel;
+    final ratio = progress;
+    return Card(
+      key: const ValueKey('home-information'),
+      color: colors.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: DefaultTextStyle.merge(
+          style: TextStyle(color: colors.onPrimaryContainer),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 city,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textTheme.headlineSmall?.copyWith(
-                  color: colorScheme.onPrimaryContainer,
-                  fontWeight: FontWeight.w700,
+                style: theme.textTheme.headlineSmall?.copyWith(
+                  color: colors.onPrimaryContainer,
+                  fontWeight: FontWeight.w800,
                 ),
               ),
-              SizedBox(height: compact ? 6 : 8),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final nextPrayerColumn = _HeaderCardInfoColumn(
-                    label: 'Sıradaki vakit',
-                    value: nextPrayerText,
-                    compact: compact,
-                  );
-                  final remainingTimeColumn = _HeaderCardInfoColumn(
-                    label: 'Kalan süre',
-                    value: remainingTimeText,
-                    compact: compact,
-                  );
-
-                  if (constraints.maxWidth < 280) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        nextPrayerColumn,
-                        SizedBox(height: compact ? 6 : 8),
-                        remainingTimeColumn,
-                      ],
-                    );
-                  }
-
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(child: nextPrayerColumn),
-                      const SizedBox(width: 12),
-                      Expanded(child: remainingTimeColumn),
-                    ],
-                  );
-                },
+              const SizedBox(height: 5),
+              Text(date),
+              if (hijriDate case final date?) Text(date),
+              Divider(
+                height: 20,
+                color: colors.onPrimaryContainer.withValues(alpha: .25),
               ),
+              Text(
+                nextPrayerIsTomorrow
+                    ? 'Sıradaki vakit · Yarın'
+                    : 'Sıradaki vakit',
+              ),
+              const SizedBox(height: 3),
+              if (prayer == null)
+                const Text('Vakit bilgisi kullanılamıyor')
+              else
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        '${prayer.name} · ${prayer.formattedTime}',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          color: colors.onPrimaryContainer,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    PrayerTimeIcon(
+                      name: prayer.name,
+                      color: colors.onPrimaryContainer,
+                    ),
+                  ],
+                ),
+              if (countdown != null) ...[
+                const SizedBox(height: 10),
+                const Text('Kalan süre'),
+                Text(
+                  countdown,
+                  style: theme.textTheme.headlineMedium?.copyWith(
+                    color: colors.onPrimaryContainer,
+                    fontWeight: FontWeight.w800,
+                    height: 1.15,
+                  ),
+                ),
+              ],
+              if (ratio != null) ...[
+                const SizedBox(height: 12),
+                LinearProgressIndicator(
+                  value: ratio,
+                  minHeight: 4,
+                  borderRadius: BorderRadius.circular(4),
+                  color: colors.onPrimaryContainer,
+                  backgroundColor: colors.onPrimaryContainer.withValues(
+                    alpha: .2,
+                  ),
+                  semanticsLabel: 'İki vakit arasında geçen süre',
+                ),
+              ],
             ],
           ),
         ),
@@ -906,45 +1097,94 @@ class _HeaderCard extends StatelessWidget {
   }
 }
 
-class _HeaderCardInfoColumn extends StatelessWidget {
-  const _HeaderCardInfoColumn({
-    required this.label,
-    required this.value,
-    required this.compact,
+class _PrayerGrid extends StatelessWidget {
+  const _PrayerGrid({
+    required this.prayers,
+    required this.nextPrayer,
+    required this.settings,
+    required this.notificationsAllowed,
+    required this.onPrayerTap,
+    this.unavailable = false,
   });
 
-  final String label;
-  final String value;
-  final bool compact;
+  final List<PrayerTime> prayers;
+  final String? nextPrayer;
+  final NotificationSettings settings;
+  final bool? notificationsAllowed;
+  final ValueChanged<PrayerTime> onPrayerTap;
+  final bool unavailable;
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context).textTheme;
+    final scaler = MediaQuery.textScalerOf(context);
+    final rtl = Directionality.of(context);
+    final landscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    final minimumWidth = prayers.fold(0.0, (width, prayer) {
+      final label = _measureText(prayer.name, theme.titleSmall, scaler, rtl);
+      final time = _measureText(
+        prayer.formattedTime,
+        theme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+        scaler,
+        rtl,
+      );
+      final textWidth =
+          (label.width > time.width ? label.width : time.width) + 20;
+      // Keep the card close to square as the two text lines grow.
+      final contentHeight = 24 + 4 + label.height + time.height + 16 + 8;
+      final requiredWidth = textWidth > contentHeight
+          ? textWidth
+          : contentHeight;
+      return width > requiredWidth ? width : requiredWidth;
+    });
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: textTheme.labelLarge?.copyWith(
-            color: colorScheme.onPrimaryContainer,
-          ),
-        ),
-        const SizedBox(height: 1),
-        Text(
-          value,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: (compact ? textTheme.titleSmall : textTheme.titleMedium)
-              ?.copyWith(
-            color: colorScheme.onPrimaryContainer,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 8.0;
+        final width = constraints.maxWidth;
+        final columns = (landscape ? [6, 3, 2, 1] : [3, 2, 1]).firstWhere(
+          (count) =>
+              count == 1 || (width - gap * (count - 1)) / count >= minimumWidth,
+        );
+        final tileWidth = (width - gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (final prayer in prayers)
+              SizedBox(
+                width: tileWidth,
+                child: PrayerTimeCard(
+                  prayerTime: prayer,
+                  isNextPrayer: prayer.name == nextPrayer,
+                  notificationsEnabled:
+                      settings.prayerSettings[prayer.name]?.anyEnabled ?? false,
+                  notificationsAllowed: notificationsAllowed,
+                  onTap: unavailable ? null : () => onPrayerTap(prayer),
+                  unavailable: unavailable,
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
+}
+
+Size _measureText(
+  String text,
+  TextStyle? style,
+  TextScaler scaler,
+  TextDirection direction, {
+  double maxWidth = double.infinity,
+}) {
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textScaler: scaler,
+    textDirection: direction,
+  )..layout(maxWidth: maxWidth);
+  final size = painter.size;
+  painter.dispose();
+  return size;
 }

@@ -2,20 +2,27 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 
-import '../../../data/models/daily_prayer_times.dart';
-import '../../../data/repositories/api_prayer_times_repository.dart';
-import '../../../data/repositories/mock_prayer_times_repository.dart';
-import '../../../data/repositories/prayer_times_repository.dart';
 import '../../../data/services/ad_service.dart';
 import '../../../data/services/notification_service.dart';
 import '../../../data/services/notification_settings_service.dart';
-import '../../../data/services/selected_city_service.dart';
 import '../../../data/services/theme_settings_service.dart';
 import 'about_screen.dart';
 import 'privacy_policy_screen.dart';
 
+import '../../../data/models/prayer_time.dart';
+import '../../prayer_times/presentation/widgets/prayer_notification_sheet.dart';
+
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({
+    super.key,
+    required this.prayerTimes,
+    required this.notificationService,
+    required this.onSavePrayer,
+  });
+
+  final List<PrayerTime> prayerTimes;
+  final NotificationService notificationService;
+  final Future<void> Function(String, PrayerNotificationSetting) onSavePrayer;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -24,10 +31,7 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final NotificationSettingsService _settingsService =
       NotificationSettingsService();
-  final NotificationService _notificationService = NotificationService.instance;
-  final SelectedCityService _selectedCityService = SelectedCityService();
-  final PrayerTimesRepository _repository = ApiPrayerTimesRepository();
-  final PrayerTimesRepository _fallbackRepository = MockPrayerTimesRepository();
+  NotificationService get _notificationService => widget.notificationService;
   final ThemeSettingsService _themeSettingsService =
       ThemeSettingsService.instance;
 
@@ -56,97 +60,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _themeMode = themeMode;
       _isLoading = false;
     });
-  }
-
-  Future<void> _setPrayerNotificationEnabled(
-    String prayerName,
-    bool enabled,
-  ) async {
-    final currentSetting =
-        _prayerSettings[prayerName] ?? NotificationSettings.defaultPrayerSetting;
-    setState(() {
-      _prayerSettings = Map<String, PrayerNotificationSetting>.from(
-        _prayerSettings,
-      )..[prayerName] = currentSetting.copyWith(enabled: enabled);
-    });
-    await _settingsService.savePrayerNotificationEnabled(prayerName, enabled);
-    await _reschedulePrayerReminders(changedPrayerName: prayerName);
-  }
-
-  Future<void> _setPrayerNotificationMinutesBefore(
-    String prayerName,
-    int minutesBefore,
-  ) async {
-    final currentSetting =
-        _prayerSettings[prayerName] ?? NotificationSettings.defaultPrayerSetting;
-    setState(() {
-      _prayerSettings = Map<String, PrayerNotificationSetting>.from(
-        _prayerSettings,
-      )..[prayerName] = currentSetting.copyWith(minutesBefore: minutesBefore);
-    });
-    await _settingsService.savePrayerNotificationMinutesBefore(
-      prayerName,
-      minutesBefore,
-    );
-    await _reschedulePrayerReminders(changedPrayerName: prayerName);
-  }
-
-  Future<void> _reschedulePrayerReminders({String? changedPrayerName}) async {
-    if (kIsWeb) {
-      return;
-    }
-
-    try {
-      final dailyPrayerTimes = await _loadCurrentPrayerTimes();
-      if (dailyPrayerTimes == null) {
-        debugPrint(
-          'Bildirimler yeniden planlanamadı: seçili şehir bulunamadı.',
-        );
-        return;
-      }
-
-      final settings = await _settingsService.readSettings();
-      final result = await _notificationService.schedulePrayerReminders(
-        dailyPrayerTimes,
-        prayerSettings: settings.prayerSettings,
-        fridayReminderMinutesBefore: settings.fridayReminderMinutesBefore,
-        allowPastDuePrayerReminders: true,
-        pastDuePrayerName: changedPrayerName,
-      );
-
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _prayerSettings = Map<String, PrayerNotificationSetting>.from(
-          settings.prayerSettings,
-        );
-      });
-      _showPrayerReminderScheduleMessageIfNeeded(result);
-    } catch (error, stackTrace) {
-      debugPrint('Bildirimler yeniden planlanamadı: $error');
-      debugPrintStack(stackTrace: stackTrace);
-    }
-  }
-
-  Future<DailyPrayerTimes?> _loadCurrentPrayerTimes() async {
-    final city = await _selectedCityService.readSelectedCity();
-    if (city == null || city.isEmpty) {
-      return null;
-    }
-
-    final date = DateTime.now();
-    try {
-      return await _repository.getDailyPrayerTimes(city: city, date: date);
-    } catch (error, stackTrace) {
-      debugPrint(
-        'Bildirim yeniden planlama için API verisi alınamadı, mock veriye '
-        'geçiliyor: $error',
-      );
-      debugPrintStack(stackTrace: stackTrace);
-      return _fallbackRepository.getDailyPrayerTimes(city: city, date: date);
-    }
   }
 
   Future<void> _openExactAlarmSettings() async {
@@ -188,32 +101,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final message = isGranted == true
         ? 'Kesin Alarm izni açık görünüyor.'
         : NotificationService.exactAlarmPermissionMessage;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
-  }
-
-  void _showPrayerReminderScheduleMessageIfNeeded(
-    NotificationScheduleResult result,
-  ) {
-    final message = result.userMessage;
-    if (message == null) {
-      return;
-    }
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        action: result.exactAlarmPermissionRequired
-            ? SnackBarAction(
-                label: 'Aç',
-                onPressed: () {
-                  _openExactAlarmSettings();
-                },
-              )
-            : null,
-      ),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _setThemeMode(ThemeMode themeMode) async {
@@ -224,18 +114,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _openAbout() async {
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => const AboutScreen(),
-      ),
-    );
+    await Navigator.of(
+      context,
+    ).push<void>(MaterialPageRoute<void>(builder: (_) => const AboutScreen()));
   }
 
   Future<void> _openPrivacyPolicy() async {
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => const PrivacyPolicyScreen(),
-      ),
+      MaterialPageRoute<void>(builder: (_) => const PrivacyPolicyScreen()),
     );
   }
 
@@ -243,128 +129,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await AdService.showPrivacyOptionsForm();
   }
 
-  Future<void> _openDurationPicker(String prayerName) async {
-    final setting =
-        _prayerSettings[prayerName] ?? NotificationSettings.defaultPrayerSetting;
-    final selectedMinutes = await showModalBottomSheet<int>(
+  Future<void> _editPrayer(String prayerName) async {
+    final allowed = await _notificationService.notificationsAllowed();
+    if (!mounted) return;
+
+    String? time;
+    for (final prayer in widget.prayerTimes) {
+      if (prayer.name == prayerName) {
+        time = prayer.formattedTime;
+        break;
+      }
+    }
+    await showPrayerNotificationSheet(
       context: context,
-      showDragHandle: true,
-      builder: (context) {
-        var selectedHour = setting.minutesBefore ~/ 60;
-        var selectedMinute = setting.minutesBefore.remainder(60);
-
-        return StatefulBuilder(
-          builder: (context, setModalState) {
-            final totalMinutes = selectedHour * 60 + selectedMinute;
-            final isValid =
-                totalMinutes >= NotificationSettings.minPrayerReminderMinutes &&
-                    totalMinutes <=
-                        NotificationSettings.maxPrayerReminderMinutes;
-
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '$prayerName bildirim süresi',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: DropdownButtonFormField<int>(
-                            initialValue: selectedHour,
-                            decoration: const InputDecoration(
-                              labelText: 'Saat',
-                              border: OutlineInputBorder(),
-                            ),
-                            items: [
-                              for (var hour = 0; hour <= 23; hour++)
-                                DropdownMenuItem<int>(
-                                  value: hour,
-                                  child: Text('$hour saat'),
-                                ),
-                            ],
-                            onChanged: (value) {
-                              if (value == null) {
-                                return;
-                              }
-
-                              setModalState(() {
-                                selectedHour = value;
-                                if (selectedHour == 0 && selectedMinute < 2) {
-                                  selectedMinute = 2;
-                                }
-                              });
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: DropdownButtonFormField<int>(
-                            initialValue: selectedMinute,
-                            decoration: const InputDecoration(
-                              labelText: 'Dakika',
-                              border: OutlineInputBorder(),
-                            ),
-                            items: [
-                              for (var minute = 0; minute <= 59; minute++)
-                                DropdownMenuItem<int>(
-                                  value: minute,
-                                  child: Text('$minute dakika'),
-                                ),
-                            ],
-                            onChanged: (value) {
-                              if (value == null) {
-                                return;
-                              }
-
-                              setModalState(() {
-                                selectedMinute = value;
-                                if (selectedHour == 0 && selectedMinute < 2) {
-                                  selectedMinute = 2;
-                                }
-                              });
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      'Minimum 0 saat 2 dakika, maksimum 23 saat 59 dakika.',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                    const SizedBox(height: 16),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FilledButton(
-                        onPressed: isValid
-                            ? () {
-                                Navigator.of(context).pop(totalMinutes);
-                              }
-                            : null,
-                        child: const Text('Kaydet'),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
+      prayerName: prayerName,
+      time: time,
+      setting:
+          _prayerSettings[prayerName] ??
+          NotificationSettings.defaultPrayerSetting,
+      notificationsAllowed: allowed,
+      onSave: (setting) async {
+        try {
+          await widget.onSavePrayer(prayerName, setting);
+        } finally {
+          await _loadSettings();
+        }
       },
     );
-
-    if (selectedMinutes == null) {
-      return;
-    }
-
-    await _setPrayerNotificationMinutesBefore(prayerName, selectedMinutes);
   }
 
   @override
@@ -380,31 +171,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 for (final prayerName in NotificationSettings.prayerNames)
                   _PrayerNotificationSettingsTile(
                     prayerName: prayerName,
-                    setting: _prayerSettings[prayerName] ??
+                    setting:
+                        _prayerSettings[prayerName] ??
                         NotificationSettings.defaultPrayerSetting,
-                    onEnabledChanged: (enabled) {
-                      _setPrayerNotificationEnabled(prayerName, enabled);
-                    },
-                    onDurationTap: () {
-                      _openDurationPicker(prayerName);
-                    },
+                    onTap: () => _editPrayer(prayerName),
                   ),
-                if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
-                  ...[
-                    const Divider(height: 24),
-                    const _SectionTitle(
-                      title: 'Gelişmiş bildirim ayarları',
+                if (!kIsWeb &&
+                    defaultTargetPlatform == TargetPlatform.android) ...[
+                  const Divider(height: 24),
+                  const _SectionTitle(title: 'Gelişmiş bildirim ayarları'),
+                  ListTile(
+                    leading: const Icon(Icons.alarm_on_outlined),
+                    title: const Text('Kesin alarm izni'),
+                    subtitle: const Text(
+                      'Android 12+ cihazlarda hatırlatmaların zamanında '
+                      'gelmesi için gerekebilir.',
                     ),
-                    ListTile(
-                      leading: const Icon(Icons.alarm_on_outlined),
-                      title: const Text('Kesin alarm izni'),
-                      subtitle: const Text(
-                        'Android 12+ cihazlarda hatırlatmaların zamanında '
-                        'gelmesi için gerekebilir.',
-                      ),
-                      onTap: _openExactAlarmSettings,
-                    ),
-                  ],
+                    onTap: _openExactAlarmSettings,
+                  ),
+                ],
                 const Divider(height: 24),
                 const _SectionTitle(title: 'Tema'),
                 RadioGroup<ThemeMode>(
@@ -473,37 +258,24 @@ class _PrayerNotificationSettingsTile extends StatelessWidget {
   const _PrayerNotificationSettingsTile({
     required this.prayerName,
     required this.setting,
-    required this.onEnabledChanged,
-    required this.onDurationTap,
+    required this.onTap,
   });
 
   final String prayerName;
   final PrayerNotificationSetting setting;
-  final ValueChanged<bool> onEnabledChanged;
-  final VoidCallback onDurationTap;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        SwitchListTile(
-          title: Text(prayerName),
-          subtitle: Text(setting.enabled ? 'Açık' : 'Kapalı'),
-          value: setting.enabled,
-          onChanged: onEnabledChanged,
-        ),
-        ListTile(
-          contentPadding: const EdgeInsetsDirectional.only(
-            start: 16,
-            end: 24,
-          ),
-          title: const Text('Hatırlatma Süresi'),
-          subtitle: Text(_formatReminderDuration(setting.minutesBefore)),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: onDurationTap,
-        ),
-        const Divider(height: 1),
-      ],
+    final atTime = setting.atTimeEnabled ? 'Açık' : 'Kapalı';
+    final reminder = setting.enabled
+        ? formatPrayerReminderDuration(setting.minutesBefore)
+        : 'Kapalı';
+    return ListTile(
+      title: Text(prayerName),
+      subtitle: Text('Vakit bildirimi: $atTime\nÖnceden hatırlat: $reminder'),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: onTap,
     );
   }
 }
@@ -517,24 +289,7 @@ class _SectionTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-      child: Text(
-        title,
-        style: Theme.of(context).textTheme.titleMedium,
-      ),
+      child: Text(title, style: Theme.of(context).textTheme.titleMedium),
     );
   }
-}
-
-String _formatReminderDuration(int totalMinutes) {
-  final hours = totalMinutes ~/ 60;
-  final minutes = totalMinutes.remainder(60);
-  if (hours == 0) {
-    return '$minutes dakika önce';
-  }
-
-  if (minutes == 0) {
-    return '$hours saat önce';
-  }
-
-  return '$hours saat $minutes dakika önce';
 }

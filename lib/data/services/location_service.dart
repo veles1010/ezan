@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
@@ -5,26 +7,37 @@ import 'package:geolocator/geolocator.dart';
 import '../turkey_cities_districts.dart';
 
 class DeviceLocation {
-  const DeviceLocation({
-    required this.latitude,
-    required this.longitude,
-  });
+  const DeviceLocation({required this.latitude, required this.longitude});
 
   final double latitude;
   final double longitude;
 }
 
 class LocationService {
+  LocationService({
+    GeolocatorPlatform? platform,
+    Future<List<Placemark>> Function(double, double)? reverseGeocode,
+  }) : _platform = platform,
+       _reverseGeocode = reverseGeocode ?? placemarkFromCoordinates;
+
+  final GeolocatorPlatform? _platform;
+  final Future<List<Placemark>> Function(double, double) _reverseGeocode;
+
+  GeolocatorPlatform get _locator => _platform ?? GeolocatorPlatform.instance;
+
+  static bool get usesApproximateAndroidLocation =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   Future<DeviceLocation> getCurrentLocation() async {
     try {
-      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      final serviceEnabled = await _locator.isLocationServiceEnabled();
       if (!serviceEnabled) {
         throw const LocationServiceException('Konum servisi kapalı.');
       }
 
-      var permission = await Geolocator.checkPermission();
+      var permission = await _locator.checkPermission();
       if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
+        permission = await _locator.requestPermission();
       }
 
       if (permission == LocationPermission.denied) {
@@ -37,21 +50,24 @@ class LocationService {
         );
       }
 
-      final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-        ),
+      final position = await _locator.getCurrentPosition(
+        locationSettings: usesApproximateAndroidLocation
+            ? const LocationSettings(
+                accuracy: LocationAccuracy.medium,
+                timeLimit: Duration(seconds: 15),
+              )
+            : const LocationSettings(accuracy: LocationAccuracy.high),
       );
 
       return DeviceLocation(
         latitude: position.latitude,
         longitude: position.longitude,
       );
+    } on TimeoutException {
+      throw const LocationServiceException('Konum alınırken süre doldu.');
     } on LocationServiceException {
       rethrow;
-    } catch (error, stackTrace) {
-      debugPrint('Konum alınırken hata: $error');
-      debugPrintStack(stackTrace: stackTrace);
+    } catch (_) {
       throw const LocationServiceException('Konum alınamadı.');
     }
   }
@@ -71,10 +87,10 @@ class LocationService {
         return null;
       }
 
-      final placemarks = await placemarkFromCoordinates(
-        location.latitude,
-        location.longitude,
-      );
+      final lookup = _reverseGeocode(location.latitude, location.longitude);
+      final placemarks = usesApproximateAndroidLocation
+          ? await lookup.timeout(const Duration(seconds: 10))
+          : await lookup;
 
       if (placemarks.isEmpty) {
         debugPrint('Geocoding sonucu boş döndü.');
@@ -82,8 +98,6 @@ class LocationService {
       }
 
       for (final placemark in placemarks) {
-        _debugPrintPlacemarkFields(placemark);
-
         final locationSelection = _matchTurkeyLocation(placemark);
         if (locationSelection != null) {
           return locationSelection;
@@ -92,9 +106,7 @@ class LocationService {
 
       debugPrint('Geocoding sonucu il/ilçe alanı eşleşmedi.');
       return null;
-    } catch (error, stackTrace) {
-      debugPrint('Konumdan il/ilçe alınırken hata: $error');
-      debugPrintStack(stackTrace: stackTrace);
+    } catch (_) {
       return null;
     }
   }
@@ -111,20 +123,14 @@ class LocationService {
       return null;
     }
 
-    final district = _firstMatchedDistrict(
-      province.name,
-      <String?>[
-        placemark.subAdministrativeArea,
-        placemark.locality,
-        placemark.subLocality,
-        placemark.name,
-      ],
-    );
+    final district = _firstMatchedDistrict(province.name, <String?>[
+      placemark.subAdministrativeArea,
+      placemark.locality,
+      placemark.subLocality,
+      placemark.name,
+    ]);
 
-    return TurkeyLocationSelection(
-      province: province.name,
-      district: district,
-    );
+    return TurkeyLocationSelection(province: province.name, district: district);
   }
 
   TurkeyProvince? _firstMatchedProvince(Iterable<String?> values) {
@@ -143,10 +149,7 @@ class LocationService {
     return null;
   }
 
-  String? _firstMatchedDistrict(
-    String provinceName,
-    Iterable<String?> values,
-  ) {
+  String? _firstMatchedDistrict(String provinceName, Iterable<String?> values) {
     final normalizedProvinceName = normalizeTurkeyLocationText(provinceName);
     for (final value in values) {
       final trimmedValue = _trimOrNull(value);
@@ -162,16 +165,6 @@ class LocationService {
     }
 
     return null;
-  }
-
-  void _debugPrintPlacemarkFields(Placemark placemark) {
-    debugPrint(
-      'Geocoding alanları: '
-      'locality=${placemark.locality}, '
-      'subLocality=${placemark.subLocality}, '
-      'subAdministrativeArea=${placemark.subAdministrativeArea}, '
-      'administrativeArea=${placemark.administrativeArea}',
-    );
   }
 
   String? _trimOrNull(String? value) {

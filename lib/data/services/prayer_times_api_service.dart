@@ -2,19 +2,22 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/daily_prayer_times.dart';
 import '../models/prayer_time.dart';
 import '../turkey_location_coordinates.dart';
 import '../turkey_cities_districts.dart';
 
+import 'prayer_time_zone.dart';
+
 class PrayerTimesApiService {
   PrayerTimesApiService({
     http.Client? client,
     TurkeyLocationCoordinateResolver? coordinateResolver,
-  })  : _client = client ?? http.Client(),
-        _coordinateResolver =
-            coordinateResolver ?? TurkeyLocationCoordinateResolver();
+  }) : _client = client ?? http.Client(),
+       _coordinateResolver =
+           coordinateResolver ?? TurkeyLocationCoordinateResolver();
 
   static const String _baseUrl = 'https://api.aladhan.com/v1/timings';
   static const String _method = '13';
@@ -28,10 +31,8 @@ class PrayerTimesApiService {
     DateTime? date,
   }) async {
     final location = _resolveLocation(city: city, district: district);
-    final coordinate = await _coordinateResolver.resolve(location);
     return _fetchDailyPrayerTimesForResolvedLocation(
       location: location,
-      coordinate: coordinate,
       date: date,
     );
   }
@@ -41,22 +42,14 @@ class PrayerTimesApiService {
     required DateTime startDate,
   }) async {
     final location = _resolveLocation(city: city);
-    final coordinate = await _coordinateResolver.resolve(location);
-    final firstDay = DateTime(startDate.year, startDate.month, startDate.day);
+    final firstDay = prayerCivilDay(startDate);
     final prayerTimes = <DailyPrayerTimes>[];
 
-    debugPrint(
-      '[PRAYER_TIMES] 30 günlük takvim için koordinat çözüldü: '
-      'displayName=${location.displayName}, '
-      'latitude=${coordinate.latitude}, longitude=${coordinate.longitude}',
-    );
-
     for (var dayOffset = 0; dayOffset < 30; dayOffset++) {
-      final date = firstDay.add(Duration(days: dayOffset));
+      final date = prayerCivilDay(firstDay, dayOffset);
       prayerTimes.add(
         await _fetchDailyPrayerTimesForResolvedLocationWithRetry(
           location: location,
-          coordinate: coordinate,
           date: date,
         ),
       );
@@ -67,37 +60,56 @@ class PrayerTimesApiService {
 
   Future<DailyPrayerTimes> _fetchDailyPrayerTimesForResolvedLocation({
     required TurkeyLocationSelection location,
-    required TurkeyLocationCoordinate coordinate,
     DateTime? date,
   }) async {
-    final uri = _buildTimingsUri(
-      date: date,
-      coordinate: coordinate,
-    );
-
-    _debugPrintPrayerTimesInput(
-      location: location,
-      coordinate: coordinate,
-      date: date,
-      uri: uri,
-    );
-    debugPrint('Aladhan API URL: $uri');
-    debugPrint('Aladhan API secilen il: ${location.province}');
-    debugPrint('Aladhan API secilen ilce: ${location.district ?? '-'}');
-    debugPrint('Aladhan API latitude: ${coordinate.latitude}');
-    debugPrint('Aladhan API longitude: ${coordinate.longitude}');
-
-    final response = await _client.get(uri);
-    debugPrint('Aladhan API statusCode: ${response.statusCode}');
-    debugPrint('Aladhan API response body: ${response.body}');
-
-    if (response.statusCode != 200) {
-      throw PrayerTimesApiException(
-        'Aladhan API hata kodu: ${response.statusCode}',
-      );
+    final requested = date ?? prayerDayAt(DateTime.now());
+    final day = _formatApiDate(requested);
+    final key =
+        'prayer.aladhan.v1.Europe-Istanbul.$_method.${location.displayName}.$day';
+    SharedPreferences? prefs;
+    try {
+      prefs = await SharedPreferences.getInstance();
+    } catch (_) {
+      // Network data is still usable if storage is unavailable.
     }
+    try {
+      final coordinate = await _coordinateResolver
+          .resolve(location)
+          .timeout(const Duration(seconds: 10));
+      final uri = _buildTimingsUri(date: requested, coordinate: coordinate);
+      final response = await _client
+          .get(uri)
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode != 200) {
+        throw PrayerTimesApiException(
+          'Aladhan API hata kodu: ${response.statusCode}',
+        );
+      }
+      final result = _decodeDaily(response.body, location, requested);
+      try {
+        await prefs?.setString(key, response.body);
+      } catch (_) {
+        // A cache write failure must not discard a valid network result.
+      }
+      return result;
+    } catch (_) {
+      final cached = prefs?.get(key);
+      if (cached is String) return _decodeDaily(cached, location, requested);
+      rethrow;
+    }
+  }
 
-    final decoded = jsonDecode(response.body);
+  DailyPrayerTimes _decodeDaily(
+    String body,
+    TurkeyLocationSelection location,
+    DateTime requested,
+  ) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } on FormatException {
+      throw const PrayerTimesApiException('Aladhan API cevabı geçersiz.');
+    }
     if (decoded is! Map<String, dynamic>) {
       throw const PrayerTimesApiException('Aladhan API cevabı geçersiz.');
     }
@@ -107,8 +119,19 @@ class PrayerTimesApiService {
       throw const PrayerTimesApiException('Aladhan API veri alanı geçersiz.');
     }
 
-    _debugPrintAladhanMeta(data);
-
+    final actual = _parseGregorianDate(data);
+    final meta = data['meta'];
+    final method = meta is Map ? meta['method'] : null;
+    if (actual == null ||
+        _formatApiDate(actual) != _formatApiDate(requested) ||
+        meta is! Map ||
+        meta['timezone'] != prayerTimeZoneName ||
+        method is! Map ||
+        method['id'].toString() != _method) {
+      throw const PrayerTimesApiException(
+        'Aladhan tarih veya yöntem bilgisi uyuşmuyor.',
+      );
+    }
     final timings = data['timings'];
     if (timings is! Map<String, dynamic>) {
       throw const PrayerTimesApiException('Aladhan API vakitleri geçersiz.');
@@ -116,7 +139,7 @@ class PrayerTimesApiService {
 
     return DailyPrayerTimes(
       city: location.displayName,
-      date: date ?? _parseGregorianDate(data) ?? DateTime.now(),
+      date: actual,
       hijriDateText: _parseHijriDateText(data),
       prayerTimes: <PrayerTime>[
         _parsePrayerTime('İmsak', timings['Fajr']),
@@ -131,26 +154,23 @@ class PrayerTimesApiService {
 
   Future<DailyPrayerTimes> _fetchDailyPrayerTimesForResolvedLocationWithRetry({
     required TurkeyLocationSelection location,
-    required TurkeyLocationCoordinate coordinate,
     required DateTime date,
   }) async {
     try {
       return await _fetchDailyPrayerTimesForResolvedLocation(
         location: location,
-        coordinate: coordinate,
         date: date,
       );
     } catch (error, stackTrace) {
       debugPrint(
         '[PRAYER_TIMES] Takvim günü yüklenemedi, tekrar deneniyor: '
-        'date=${_formatApiDate(date)}, location=${location.displayName}, '
+        'date=${_formatApiDate(date)}, '
         'hata=$error',
       );
       debugPrintStack(stackTrace: stackTrace);
       await Future<void>.delayed(const Duration(milliseconds: 300));
       return _fetchDailyPrayerTimesForResolvedLocation(
         location: location,
-        coordinate: coordinate,
         date: date,
       );
     }
@@ -160,7 +180,7 @@ class PrayerTimesApiService {
     required TurkeyLocationCoordinate coordinate,
     DateTime? date,
   }) {
-    final apiDate = _formatApiDate(date ?? DateTime.now());
+    final apiDate = _formatApiDate(date ?? prayerDayAt(DateTime.now()));
     final endpoint = '$_baseUrl/$apiDate';
     final queryParameters = <String, String>{
       'latitude': coordinate.latitude.toString(),
@@ -188,61 +208,12 @@ class PrayerTimesApiService {
         TurkeyLocationSelection(province: city);
   }
 
-  void _debugPrintPrayerTimesInput({
-    required TurkeyLocationSelection location,
-    required TurkeyLocationCoordinate coordinate,
-    required Uri uri,
-    DateTime? date,
-  }) {
-    debugPrint(
-      '[PRAYER_TIMES] Input: '
-      'displayName=${location.displayName}, '
-      'province=${location.province}, '
-      'district=${location.district ?? '-'}, '
-      'latitude=${coordinate.latitude}, '
-      'longitude=${coordinate.longitude}, '
-      'method=$_method, '
-      'date=${date == null ? 'today' : _formatApiDate(date)}, '
-      'endpoint=$_baseUrl',
-    );
-    debugPrint(
-      '[PRAYER_TIMES] Coordinate input: '
-      'latitude=${coordinate.latitude}, longitude=${coordinate.longitude}',
-    );
-    debugPrint('[PRAYER_TIMES] Request URI: $uri');
-  }
-
-  void _debugPrintAladhanMeta(Map<String, dynamic> data) {
-    final meta = data['meta'];
-    if (meta is! Map<String, dynamic>) {
-      debugPrint('[PRAYER_TIMES] Aladhan meta alanı yok.');
-      return;
-    }
-
-    final method = meta['method'];
-    Object? methodId;
-    Object? methodName;
-    if (method is Map<String, dynamic>) {
-      methodId = method['id'];
-      methodName = method['name'];
-    }
-
-    debugPrint(
-      '[PRAYER_TIMES] Aladhan resolved meta: '
-      'latitude=${meta['latitude']}, '
-      'longitude=${meta['longitude']}, '
-      'timezone=${meta['timezone']}, '
-      'methodId=${methodId ?? '-'}, '
-      'methodName=${methodName ?? '-'}',
-    );
-  }
-
   PrayerTime _parsePrayerTime(String name, Object? value) {
     if (value is! String) {
       throw PrayerTimesApiException('$name vakti eksik.');
     }
 
-    final match = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(value);
+    final match = RegExp(r'^(\d{1,2}):(\d{2})$').firstMatch(value);
     if (match == null) {
       throw PrayerTimesApiException('$name vakti okunamadı.');
     }
@@ -250,6 +221,9 @@ class PrayerTimesApiService {
     final hour = int.parse(match.group(1)!);
     final minute = int.parse(match.group(2)!);
 
+    if (hour > 23 || minute > 59) {
+      throw PrayerTimesApiException('$name vakti geçersiz.');
+    }
     return PrayerTime(name: name, hour: hour, minute: minute);
   }
 
@@ -281,7 +255,10 @@ class PrayerTimesApiService {
       return null;
     }
 
-    return DateTime(year, month, day);
+    final parsed = DateTime.utc(year, month, day);
+    return parsed.year == year && parsed.month == month && parsed.day == day
+        ? parsed
+        : null;
   }
 
   String? _parseHijriDateText(Map<String, dynamic> data) {

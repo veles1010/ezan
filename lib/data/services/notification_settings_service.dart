@@ -4,17 +4,23 @@ class PrayerNotificationSetting {
   const PrayerNotificationSetting({
     required this.enabled,
     required this.minutesBefore,
+    this.atTimeEnabled = false,
   });
 
   final bool enabled;
   final int minutesBefore;
+  final bool atTimeEnabled;
+
+  bool get anyEnabled => enabled || atTimeEnabled;
 
   PrayerNotificationSetting copyWith({
     bool? enabled,
+    bool? atTimeEnabled,
     int? minutesBefore,
   }) {
     return PrayerNotificationSetting(
       enabled: enabled ?? this.enabled,
+      atTimeEnabled: atTimeEnabled ?? this.atTimeEnabled,
       minutesBefore: minutesBefore ?? this.minutesBefore,
     );
   }
@@ -22,7 +28,7 @@ class PrayerNotificationSetting {
   @override
   String toString() {
     return 'PrayerNotificationSetting('
-        'enabled: $enabled, minutesBefore: $minutesBefore)';
+        'enabled: $enabled, atTimeEnabled: $atTimeEnabled, minutesBefore: $minutesBefore)';
   }
 }
 
@@ -46,9 +52,9 @@ class NotificationSettings {
   static const int defaultPrayerReminderMinutes = 10;
   static const PrayerNotificationSetting defaultPrayerSetting =
       PrayerNotificationSetting(
-    enabled: true,
-    minutesBefore: defaultPrayerReminderMinutes,
-  );
+        enabled: true,
+        minutesBefore: defaultPrayerReminderMinutes,
+      );
 
   static const int fridayReminderOff = 0;
   static const List<int> allowedFridayReminderMinutes = <int>[
@@ -74,7 +80,7 @@ class NotificationSettings {
   final int fridayReminderMinutesBefore;
 
   bool get notificationsEnabled {
-    return prayerSettings.values.any((setting) => setting.enabled);
+    return prayerSettings.values.any((setting) => setting.anyEnabled);
   }
 
   int get minutesBefore {
@@ -94,8 +100,6 @@ class NotificationSettings {
 }
 
 class NotificationSettingsService {
-  static const String _notificationsEnabledKey = 'notifications_enabled';
-  static const String _minutesBeforeKey = 'notification_minutes_before';
   static const String _fridayReminderMinutesBeforeKey =
       'friday_reminder_minutes_before';
   static const Map<String, String> _prayerPreferenceSlugs = <String, String>{
@@ -112,89 +116,54 @@ class NotificationSettingsService {
     final prayerSettings = <String, PrayerNotificationSetting>{};
 
     for (final prayerName in NotificationSettings.prayerNames) {
-      final enabledKey = _prayerEnabledKey(prayerName);
-      final minutesKey = _prayerMinutesBeforeKey(prayerName);
-      final storedEnabled = prefs.getBool(enabledKey);
-      final storedMinutes = prefs.getInt(minutesKey);
-      final enabled =
-          storedEnabled ?? NotificationSettings.defaultPrayerSetting.enabled;
-      final minutesBefore = _normalizePrayerReminderMinutes(storedMinutes);
-
-      if (storedEnabled == null) {
-        await prefs.setBool(enabledKey, enabled);
+      final stored = prefs.getStringList(_prayerSettingKey(prayerName));
+      if (stored != null && stored.length == 3) {
+        prayerSettings[prayerName] = PrayerNotificationSetting(
+          enabled: stored[0] == 'true',
+          atTimeEnabled: stored[1] == 'true',
+          minutesBefore: _normalizePrayerReminderMinutes(
+            int.tryParse(stored[2]),
+          ),
+        );
+      } else {
+        prayerSettings[prayerName] = PrayerNotificationSetting(
+          enabled:
+              prefs.getBool(_prayerEnabledKey(prayerName)) ??
+              NotificationSettings.defaultPrayerSetting.enabled,
+          minutesBefore: _normalizePrayerReminderMinutes(
+            prefs.getInt(_prayerMinutesBeforeKey(prayerName)),
+          ),
+        );
       }
-      if (storedMinutes != minutesBefore) {
-        await prefs.setInt(minutesKey, minutesBefore);
-      }
-
-      prayerSettings[prayerName] = PrayerNotificationSetting(
-        enabled: enabled,
-        minutesBefore: minutesBefore,
-      );
     }
 
     final fridayReminderMinutesBefore =
         prefs.getInt(_fridayReminderMinutesBeforeKey) ??
-            NotificationSettings.defaults.fridayReminderMinutesBefore;
+        NotificationSettings.defaults.fridayReminderMinutesBefore;
 
     return NotificationSettings(
       prayerSettings: prayerSettings,
       fridayReminderMinutesBefore:
           NotificationSettings.allowedFridayReminderMinutes.contains(
-        fridayReminderMinutesBefore,
-      )
-              ? fridayReminderMinutesBefore
-              : NotificationSettings.defaults.fridayReminderMinutesBefore,
+            fridayReminderMinutesBefore,
+          )
+          ? fridayReminderMinutesBefore
+          : NotificationSettings.defaults.fridayReminderMinutesBefore,
     );
   }
 
-  Future<void> saveNotificationsEnabled(bool enabled) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_notificationsEnabledKey, enabled);
-
-    for (final prayerName in NotificationSettings.prayerNames) {
-      await prefs.setBool(_prayerEnabledKey(prayerName), enabled);
-    }
-  }
-
-  Future<void> saveMinutesBefore(int minutesBefore) async {
-    final normalizedMinutes = _normalizePrayerReminderMinutes(minutesBefore);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_minutesBeforeKey, normalizedMinutes);
-
-    for (final prayerName in NotificationSettings.prayerNames) {
-      await prefs.setInt(
-        _prayerMinutesBeforeKey(prayerName),
-        normalizedMinutes,
-      );
-    }
-  }
-
-  Future<void> savePrayerNotificationEnabled(
+  Future<void> savePrayerSetting(
     String prayerName,
-    bool enabled,
+    PrayerNotificationSetting setting,
   ) async {
-    if (!_isKnownPrayerName(prayerName)) {
-      return;
-    }
-
+    if (!_isKnownPrayerName(prayerName)) return;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_prayerEnabledKey(prayerName), enabled);
-  }
-
-  Future<void> savePrayerNotificationMinutesBefore(
-    String prayerName,
-    int minutesBefore,
-  ) async {
-    if (!_isKnownPrayerName(prayerName)) {
-      return;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(
-      _prayerMinutesBeforeKey(prayerName),
-      _normalizePrayerReminderMinutes(minutesBefore),
-    );
+    final saved = await prefs.setStringList(_prayerSettingKey(prayerName), [
+      setting.enabled.toString(),
+      setting.atTimeEnabled.toString(),
+      _normalizePrayerReminderMinutes(setting.minutesBefore).toString(),
+    ]);
+    if (!saved) throw StateError('Bildirim tercihi kaydedilemedi.');
   }
 
   Future<void> saveFridayReminderMinutesBefore(int minutesBefore) async {
@@ -211,6 +180,9 @@ class NotificationSettingsService {
   bool _isKnownPrayerName(String prayerName) {
     return _prayerPreferenceSlugs.containsKey(prayerName);
   }
+
+  String _prayerSettingKey(String prayerName) =>
+      'notification_${_prayerPreferenceSlug(prayerName)}_setting';
 
   String _prayerEnabledKey(String prayerName) {
     return 'notification_${_prayerPreferenceSlug(prayerName)}_enabled';

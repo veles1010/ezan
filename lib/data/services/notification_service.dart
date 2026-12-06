@@ -8,12 +8,31 @@ import 'package:timezone/timezone.dart' as tz;
 
 import '../models/daily_prayer_times.dart';
 import '../models/prayer_time.dart';
+import '../turkey_cities_districts.dart';
+import '../turkey_location_coordinates.dart';
 import 'notification_settings_service.dart';
+import 'prayer_time_zone.dart';
 
 class NotificationService {
-  NotificationService._();
+  NotificationService._({
+    FlutterLocalNotificationsPlugin? plugin,
+    DateTime Function()? now,
+    bool initialized = false,
+  }) : _plugin = plugin ?? FlutterLocalNotificationsPlugin(),
+       _now = now ?? DateTime.now,
+       _isInitialized = initialized,
+       _legacyPrayerAlarmsReady = initialized;
+
+  @visibleForTesting
+  NotificationService.forTesting(
+    FlutterLocalNotificationsPlugin plugin,
+    DateTime Function() now,
+  ) : this._(plugin: plugin, now: now, initialized: true);
 
   static final NotificationService instance = NotificationService._();
+  static const _androidPrayerAlarms = MethodChannel(
+    'ezan_vakti/android_prayer_alarms',
+  );
   static const String exactAlarmPermissionMessage =
       'Namaz hatırlatmalarının zamanında gelmesi için Kesin Alarm iznini '
       'açmanız gerekiyor.';
@@ -32,10 +51,12 @@ class NotificationService {
   static const Duration _nearPastReminderTolerance = Duration(seconds: 90);
   static const Duration _safeShortScheduleDelay = Duration(seconds: 5);
 
-  final FlutterLocalNotificationsPlugin _plugin =
-      FlutterLocalNotificationsPlugin();
+  final FlutterLocalNotificationsPlugin _plugin;
+  final DateTime Function() _now;
+  Future<void> _scheduleTail = Future.value();
 
-  bool _isInitialized = false;
+  bool _isInitialized;
+  bool _legacyPrayerAlarmsReady;
   Set<int> _scheduledPrayerNotificationIds = <int>{};
   Set<int> _scheduledFridayNotificationIds = <int>{};
 
@@ -58,7 +79,9 @@ class NotificationService {
 
     await _prepareLocalTimezone();
 
-    const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const androidSettings = AndroidInitializationSettings(
+      '@mipmap/ic_launcher',
+    );
     const iosSettings = DarwinInitializationSettings(
       requestAlertPermission: true,
       requestBadgePermission: true,
@@ -76,12 +99,166 @@ class NotificationService {
 
     await _plugin.initialize(initSettings);
     debugPrint('[NOTIFICATION] FlutterLocalNotificationsPlugin initialized.');
+    if (!_usesNativePrayerAlarms) await migrateLegacyPrayerAlarms();
     await _requestRuntimePermissions();
     _isInitialized = true;
     debugPrint('[NOTIFICATION] initialize success.');
   }
 
+  @visibleForTesting
+  Future<bool> migrateLegacyPrayerAlarms() async {
+    const key = 'istanbul_prayer_alarm_migration_v2';
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(key) == true) {
+        return _legacyPrayerAlarmsReady = true;
+      }
+      final prayerIds = await _readTrackedPrayerNotificationIds();
+      final fridayIds = await _readTrackedFridayNotificationIds();
+      final canceled = <int>{};
+      for (final id in {...prayerIds, ...fridayIds}) {
+        final isPrayerId =
+            prayerIds.contains(id) &&
+            (_isLegacyPrayerId(id) ||
+                (id >= _prayerSlot(0, false) &&
+                    id <=
+                        _prayerSlot(
+                          NotificationSettings.prayerNames.length - 1,
+                          true,
+                        )));
+        final isFridayId =
+            fridayIds.contains(id) &&
+            id >= _fridayNotificationIdBase &&
+            id < _fridayNotificationIdBase + _fridayNotificationIdRange;
+        if (!isPrayerId && !isFridayId) {
+          canceled.add(id);
+          continue;
+        }
+        try {
+          await _plugin.cancel(id);
+          canceled.add(id);
+        } catch (error) {
+          debugPrint('Eski namaz alarmı iptal edilemedi: $id, $error');
+        }
+      }
+      final remainingPrayer = prayerIds.difference(canceled);
+      final remainingFriday = fridayIds.difference(canceled);
+      await _saveTrackedPrayerNotificationIds(remainingPrayer);
+      await _saveTrackedFridayNotificationIds(remainingFriday);
+      if (remainingPrayer.isNotEmpty || remainingFriday.isNotEmpty) {
+        return _legacyPrayerAlarmsReady = false;
+      }
+      return _legacyPrayerAlarmsReady = await prefs.setBool(key, true);
+    } catch (error) {
+      debugPrint('Namaz alarmı geçişi tamamlanamadı: $error');
+      return _legacyPrayerAlarmsReady = false;
+    }
+  }
+
+  Future<bool?> notificationsAllowed() async {
+    if (kIsWeb) return false;
+    try {
+      if (_isAndroidPlatform) {
+        return await _plugin
+            .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin
+            >()
+            ?.areNotificationsEnabled();
+      }
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        final permissions = await _plugin
+            .resolvePlatformSpecificImplementation<
+              IOSFlutterLocalNotificationsPlugin
+            >()
+            ?.checkPermissions();
+        return permissions?.isEnabled;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  Future<T> _serializeSchedule<T>(Future<T> Function() action) {
+    final result = _scheduleTail.then((_) => action());
+    _scheduleTail = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
   Future<NotificationScheduleResult> schedulePrayerReminders(
+    DailyPrayerTimes dailyPrayerTimes, {
+    required Map<String, PrayerNotificationSetting> prayerSettings,
+    int fridayReminderMinutesBefore = 0,
+    bool allowPastDuePrayerReminders = false,
+    String? pastDuePrayerName,
+  }) => _serializeSchedule(
+    () => _usesNativePrayerAlarms
+        ? _reconcileNativePrayerAlarms(dailyPrayerTimes.city, refresh: true)
+        : _schedulePrayerReminders(
+            dailyPrayerTimes,
+            prayerSettings: prayerSettings,
+            fridayReminderMinutesBefore: fridayReminderMinutesBefore,
+            allowPastDuePrayerReminders: allowPastDuePrayerReminders,
+            pastDuePrayerName: pastDuePrayerName,
+          ),
+  );
+
+  Future<NotificationScheduleResult> schedulePrayerSetting(
+    DailyPrayerTimes? day,
+    String prayerName,
+    PrayerNotificationSetting setting,
+  ) => _serializeSchedule(() async {
+    if (_usesNativePrayerAlarms) return _reconcileNativePrayerAlarms(day?.city);
+    final index = NotificationSettings.prayerNames.indexOf(prayerName);
+    final prayer = day == null ? null : _findPrayerTimeByName(day, prayerName);
+    if (kIsWeb || index < 0) {
+      return const NotificationScheduleResult(scheduledAny: false);
+    }
+
+    if (!_isInitialized) await initialize();
+    if (!_legacyPrayerAlarmsReady && !await migrateLegacyPrayerAlarms()) {
+      return const NotificationScheduleResult(scheduledAny: false);
+    }
+    final tracked = await _readTrackedPrayerNotificationIds();
+    final outdated = {_prayerSlot(index, false), _prayerSlot(index, true)};
+    // Older releases used a city/time hash. Recover only this prayer's
+    // tracked legacy IDs from the platform's pending requests.
+    if (tracked.any(_isLegacyPrayerId)) {
+      for (final request in await _plugin.pendingNotificationRequests()) {
+        if (tracked.contains(request.id) &&
+            _isLegacyPrayerId(request.id) &&
+            request.title == '$prayerName vakti yaklaşıyor') {
+          outdated.add(request.id);
+        }
+      }
+    }
+    for (final id in outdated) {
+      await _plugin.cancel(id);
+      tracked.remove(id);
+    }
+    await _saveTrackedPrayerNotificationIds(tracked);
+    if (prayer == null || day == null) {
+      return const NotificationScheduleResult(scheduledAny: false);
+    }
+    final result = await _schedulePrayerTypes(
+      day,
+      prayer,
+      setting,
+      strictReminder: true,
+    );
+    tracked.addAll(result.ids);
+    await _saveTrackedPrayerNotificationIds(tracked);
+    return NotificationScheduleResult(
+      scheduledAny: result.ids.isNotEmpty,
+      exactAlarmPermissionRequired: result.exactRequired,
+      failed: result.failed,
+    );
+  });
+
+  Future<NotificationScheduleResult> _schedulePrayerReminders(
     DailyPrayerTimes dailyPrayerTimes, {
     required Map<String, PrayerNotificationSetting> prayerSettings,
     int fridayReminderMinutesBefore = 0,
@@ -111,6 +288,9 @@ class NotificationService {
         await initialize();
       }
 
+      if (!_legacyPrayerAlarmsReady && !await migrateLegacyPrayerAlarms()) {
+        return const NotificationScheduleResult(scheduledAny: false);
+      }
       await _cancelTrackedPrayerReminderNotifications();
       await _cancelTrackedFridayPrayerReminderNotifications();
       await _debugPrintPendingNotificationRequests(
@@ -123,91 +303,17 @@ class NotificationService {
       final scheduledFridayNotificationIds = <int>{};
 
       for (final prayerTime in dailyPrayerTimes.prayerTimes) {
-        final prayerSetting = prayerSettings[prayerTime.name] ??
-            NotificationSettings.defaultPrayerSetting;
-        if (!prayerSetting.enabled) {
-          debugPrint(
-            '[NOTIFICATION] Prayer reminder skipped: disabled. '
-            'name=${prayerTime.name}',
-          );
-          continue;
-        }
-
-        final minutesBefore = prayerSetting.minutesBefore;
-        final basePrayerDateTime = prayerTime.dateTimeOn(dailyPrayerTimes.date);
-        final now = DateTime.now();
-        final prayerDateTime = _resolvePrayerDateTimeForSchedule(
-          basePrayerDateTime: basePrayerDateTime,
-          now: now,
-        );
-        final rolledToNextDay = !_isSameDate(
-          basePrayerDateTime,
-          prayerDateTime,
-        );
-        final computedNotificationDate =
-            prayerDateTime.subtract(Duration(minutes: minutesBefore));
-        final notificationId = _notificationId(
-          dailyPrayerTimes.city,
+        final result = await _schedulePrayerTypes(
+          dailyPrayerTimes,
           prayerTime,
-        );
-
-        debugPrint(
-          '[NOTIFICATION] Evaluating prayer reminder. '
-          'name=${prayerTime.name}, '
-          'now=$now, '
-          'basePrayerTime=$basePrayerDateTime, '
-          'prayerTime=$prayerDateTime, '
-          'prayerDate=${_formatLogDate(prayerDateTime)}, '
-          'rolledToNextDay=$rolledToNextDay, '
-          'selectedReminderDuration=${Duration(minutes: minutesBefore)}, '
-          'computedNotificationTime=$computedNotificationDate, '
-          'notificationId=$notificationId',
-        );
-
-        final scheduledDate = _resolvePrayerReminderScheduleDate(
-          now: now,
-          prayerDateTime: prayerDateTime,
-          computedNotificationDate: computedNotificationDate,
+          prayerSettings[prayerTime.name] ??
+              NotificationSettings.defaultPrayerSetting,
           allowPastDuePrayerReminders: allowPastDuePrayerReminders,
           pastDuePrayerName: pastDuePrayerName,
-          prayerName: prayerTime.name,
-          notificationId: notificationId,
         );
-        if (scheduledDate == null) {
-          continue;
-        }
-
-        final notificationDate = tz.TZDateTime.from(scheduledDate, tz.local);
-        debugPrint(
-          '[NOTIFICATION] Scheduling prayer reminder... '
-          'id=$notificationId, name=${prayerTime.name}, '
-          'scheduledFor=$notificationDate, '
-          'computedNotificationTime=$computedNotificationDate',
-        );
-        final attempt = await _schedulePrayerReminderWithFallback(
-          notificationId: notificationId,
-          dailyPrayerTimes: dailyPrayerTimes,
-          prayerTime: prayerTime,
-          notificationDate: notificationDate,
-          minutesBefore: minutesBefore,
-        );
-        exactAlarmPermissionRequired =
-            exactAlarmPermissionRequired ||
-                attempt.exactAlarmPermissionRequired;
-
-        if (!attempt.scheduled) {
-          continue;
-        }
-
-        scheduledPrayerNotificationIds.add(notificationId);
-        scheduledNotificationCount++;
-        debugPrint(
-          'Bildirim planlandı: '
-          'vakit adı=${prayerTime.name}, '
-          'vakit saati=${prayerTime.formattedTime}, '
-          'bildirim zamanı=$notificationDate, '
-          'notification id=$notificationId',
-        );
+        scheduledPrayerNotificationIds.addAll(result.ids);
+        scheduledNotificationCount += result.ids.length;
+        exactAlarmPermissionRequired |= result.exactRequired;
       }
 
       if (scheduledNotificationCount == 0) {
@@ -223,9 +329,11 @@ class NotificationService {
       );
       exactAlarmPermissionRequired =
           exactAlarmPermissionRequired ||
-              fridayScheduleResult.exactAlarmPermissionRequired;
+          fridayScheduleResult.exactAlarmPermissionRequired;
       if (fridayScheduleResult.notificationId != null) {
-        scheduledFridayNotificationIds.add(fridayScheduleResult.notificationId!);
+        scheduledFridayNotificationIds.add(
+          fridayScheduleResult.notificationId!,
+        );
       }
       if (fridayScheduleResult.scheduled) {
         scheduledFridayNotificationCount++;
@@ -244,7 +352,8 @@ class NotificationService {
       );
       return NotificationScheduleResult(
         scheduledAny:
-            scheduledNotificationCount > 0 || scheduledFridayNotificationCount > 0,
+            scheduledNotificationCount > 0 ||
+            scheduledFridayNotificationCount > 0,
         exactAlarmPermissionRequired: exactAlarmPermissionRequired,
       );
     } catch (error, stackTrace) {
@@ -257,13 +366,76 @@ class NotificationService {
     }
   }
 
-  Future<void> cancelPrayerReminders() async {
+  Future<({Set<int> ids, bool exactRequired, bool failed})>
+  _schedulePrayerTypes(
+    DailyPrayerTimes day,
+    PrayerTime prayer,
+    PrayerNotificationSetting setting, {
+    bool strictReminder = false,
+    bool allowPastDuePrayerReminders = false,
+    String? pastDuePrayerName,
+  }) async {
+    final ids = <int>{};
+    var exactRequired = false;
+    var failed = false;
+    final index = NotificationSettings.prayerNames.indexOf(prayer.name);
+    if (index < 0 || !setting.anyEnabled) {
+      return (ids: ids, exactRequired: false, failed: false);
+    }
+    final now = _now();
+    final prayerDate = prayer.dateTimeOn(day.date);
+    if (!prayerDate.isAfter(now)) {
+      return (ids: ids, exactRequired: false, failed: false);
+    }
+    for (final atTime in [false, true]) {
+      if (atTime ? !setting.atTimeEnabled : !setting.enabled) continue;
+      final minutes = atTime ? 0 : setting.minutesBefore;
+      final id = _prayerSlot(index, atTime);
+      final planned = prayerDate.subtract(Duration(minutes: minutes));
+      final date = planned.isAfter(now) || strictReminder
+          ? planned
+          : _resolvePrayerReminderScheduleDate(
+              now: now,
+              prayerDateTime: prayerDate,
+              computedNotificationDate: planned,
+              allowPastDuePrayerReminders: allowPastDuePrayerReminders,
+              pastDuePrayerName: pastDuePrayerName,
+              prayerName: prayer.name,
+              notificationId: id,
+            );
+      if (date == null || !date.isAfter(_now())) continue;
+      final attempt = await _schedulePrayerReminderWithFallback(
+        notificationId: id,
+        dailyPrayerTimes: day,
+        prayerTime: prayer,
+        notificationDate: prayerLocalTime(date),
+        minutesBefore: minutes,
+      );
+      if (attempt.scheduled) ids.add(id);
+      failed |= !attempt.scheduled;
+      exactRequired |= attempt.exactAlarmPermissionRequired;
+    }
+    return (ids: ids, exactRequired: exactRequired, failed: failed);
+  }
+
+  Future<void> cancelPrayerReminders() =>
+      _serializeSchedule(_cancelPrayerReminders);
+
+  Future<void> _cancelPrayerReminders() async {
+    if (_usesNativePrayerAlarms) {
+      await _reconcileNativePrayerAlarms(null);
+      return;
+    }
     if (kIsWeb) {
       return;
     }
 
     if (!_isInitialized) {
       await initialize();
+    }
+
+    if (!_legacyPrayerAlarmsReady && !await migrateLegacyPrayerAlarms()) {
+      return;
     }
 
     await _cancelTrackedPrayerReminderNotifications();
@@ -284,7 +456,9 @@ class NotificationService {
       }
 
       final notificationId = _nextTestNotificationId();
-      debugPrint('[NOTIFICATION] Immediate test notification id=$notificationId');
+      debugPrint(
+        '[NOTIFICATION] Immediate test notification id=$notificationId',
+      );
       await _plugin.show(
         notificationId,
         'Ezan Zamanı Test',
@@ -335,9 +509,7 @@ class NotificationService {
       }
 
       final canSchedule = await androidPlugin.canScheduleExactNotifications();
-      debugPrint(
-        '[NOTIFICATION] Exact alarm permission result: $canSchedule',
-      );
+      debugPrint('[NOTIFICATION] Exact alarm permission result: $canSchedule');
       return canSchedule;
     } catch (error, stackTrace) {
       debugPrint('Kesin alarm izni kontrol edilemedi: $error');
@@ -377,8 +549,8 @@ class NotificationService {
     }
   }
 
-  Future<NotificationScheduleResult> scheduleTestNotificationAfterOneMinute()
-      async {
+  Future<NotificationScheduleResult>
+  scheduleTestNotificationAfterOneMinute() async {
     if (kIsWeb) {
       debugPrint(
         '[NOTIFICATION] scheduleTestNotificationAfterOneMinute skipped: web.',
@@ -398,8 +570,9 @@ class NotificationService {
       await _prepareLocalTimezone();
 
       final notificationId = _nextTestNotificationId();
-      final notificationDate =
-          tz.TZDateTime.now(tz.local).add(const Duration(minutes: 1));
+      final notificationDate = tz.TZDateTime.now(
+        tz.local,
+      ).add(const Duration(minutes: 1));
 
       debugPrint('[NOTIFICATION] Scheduled for: $notificationDate');
       debugPrint('[NOTIFICATION] Test notification id=$notificationId');
@@ -543,16 +716,16 @@ class NotificationService {
     required int minutesBefore,
     required AndroidScheduleMode androidScheduleMode,
   }) async {
-    debugPrint(
-      '[NOTIFICATION] zonedSchedule prayer reminder. '
-      'id=$notificationId, title=${prayerTime.name} vakti yaklaşıyor, '
-      'scheduledFor=$notificationDate, mode=$androidScheduleMode',
-    );
+    final atTime = minutesBefore == 0;
     await _plugin.zonedSchedule(
       notificationId,
-      '${prayerTime.name} vakti yaklaşıyor',
-      '${dailyPrayerTimes.city} için ${prayerTime.formattedTime} vaktine '
-          '$minutesBefore dakika kaldı.',
+      atTime
+          ? '${prayerTime.name} vakti'
+          : '${prayerTime.name} vakti yaklaşıyor',
+      atTime
+          ? '${dailyPrayerTimes.city} · ${prayerTime.formattedTime}'
+          : '${dailyPrayerTimes.city} için ${prayerTime.formattedTime} vaktine '
+                '$minutesBefore dakika kaldı.',
       notificationDate,
       const NotificationDetails(
         android: AndroidNotificationDetails(
@@ -573,8 +746,11 @@ class NotificationService {
       uiLocalNotificationDateInterpretation:
           UILocalNotificationDateInterpretation.absoluteTime,
       androidScheduleMode: androidScheduleMode,
+      payload: 'verified_istanbul_prayer_v3',
     );
-    debugPrint('[NOTIFICATION] zonedSchedule prayer success. id=$notificationId');
+    debugPrint(
+      '[NOTIFICATION] zonedSchedule prayer success. id=$notificationId',
+    );
   }
 
   Future<_FridayScheduleResult> _scheduleFridayPrayerReminderIfNeeded(
@@ -617,7 +793,7 @@ class NotificationService {
     final scheduledDate = dhuhrPrayerTime
         .dateTimeOn(dailyPrayerTimes.date)
         .subtract(Duration(minutes: minutesBefore));
-    if (scheduledDate.isBefore(DateTime.now())) {
+    if (scheduledDate.isBefore(_now())) {
       debugPrint(
         'Cuma hatırlatması planlanmadı: bildirim zamanı geçti. '
         'cuma saati=${dhuhrPrayerTime.formattedTime}, '
@@ -630,7 +806,7 @@ class NotificationService {
       dailyPrayerTimes.city,
       dailyPrayerTimes.date,
     );
-    final notificationDate = tz.TZDateTime.from(scheduledDate, tz.local);
+    final notificationDate = prayerLocalTime(scheduledDate);
     debugPrint(
       '[NOTIFICATION] Scheduling Friday reminder... '
       'id=$notificationId, scheduledFor=$notificationDate',
@@ -764,8 +940,11 @@ class NotificationService {
       uiLocalNotificationDateInterpretation:
           UILocalNotificationDateInterpretation.absoluteTime,
       androidScheduleMode: androidScheduleMode,
+      payload: 'verified_istanbul_prayer_v3',
     );
-    debugPrint('[NOTIFICATION] zonedSchedule Friday success. id=$notificationId');
+    debugPrint(
+      '[NOTIFICATION] zonedSchedule Friday success. id=$notificationId',
+    );
   }
 
   Future<_ScheduleAttempt> _scheduleTestNotificationWithFallback({
@@ -877,8 +1056,8 @@ class NotificationService {
         >();
     try {
       debugPrint('[NOTIFICATION] Requesting Android POST_NOTIFICATIONS...');
-      final notificationPermissionGranted =
-          await androidPlugin?.requestNotificationsPermission();
+      final notificationPermissionGranted = await androidPlugin
+          ?.requestNotificationsPermission();
       debugPrint(
         '[NOTIFICATION] Android POST_NOTIFICATIONS result: '
         '$notificationPermissionGranted',
@@ -888,15 +1067,13 @@ class NotificationService {
       debugPrintStack(stackTrace: stackTrace);
     }
 
-    final canScheduleExactAlarmNotifications =
-        await canScheduleExactAlarms();
-    debugPrint(
-      'Kesin alarm izni durumu: $canScheduleExactAlarmNotifications',
-    );
+    final canScheduleExactAlarmNotifications = await canScheduleExactAlarms();
+    debugPrint('Kesin alarm izni durumu: $canScheduleExactAlarmNotifications');
 
-    final iosPlugin = _plugin.resolvePlatformSpecificImplementation<
-      IOSFlutterLocalNotificationsPlugin
-    >();
+    final iosPlugin = _plugin
+        .resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin
+        >();
     try {
       debugPrint('[NOTIFICATION] Requesting iOS notification permissions...');
       final iosPermissionGranted = await iosPlugin?.requestPermissions(
@@ -1019,7 +1196,9 @@ class NotificationService {
 
     await prefs.setStringList(
       _prayerNotificationIdsPrefsKey,
-      notificationIds.map((notificationId) => notificationId.toString()).toList()
+      notificationIds
+          .map((notificationId) => notificationId.toString())
+          .toList()
         ..sort(),
     );
   }
@@ -1037,32 +1216,11 @@ class NotificationService {
 
     await prefs.setStringList(
       _fridayNotificationIdsPrefsKey,
-      notificationIds.map((notificationId) => notificationId.toString()).toList()
+      notificationIds
+          .map((notificationId) => notificationId.toString())
+          .toList()
         ..sort(),
     );
-  }
-
-  DateTime _resolvePrayerDateTimeForSchedule({
-    required DateTime basePrayerDateTime,
-    required DateTime now,
-  }) {
-    var prayerDateTime = basePrayerDateTime;
-    var rolledDays = 0;
-
-    while (!prayerDateTime.isAfter(now)) {
-      prayerDateTime = prayerDateTime.add(const Duration(days: 1));
-      rolledDays++;
-    }
-
-    if (rolledDays > 0) {
-      debugPrint(
-        '[NOTIFICATION] Prayer time moved to next schedule date. '
-        'basePrayerTime=$basePrayerDateTime, '
-        'resolvedPrayerTime=$prayerDateTime, rolledDays=$rolledDays',
-      );
-    }
-
-    return prayerDateTime;
   }
 
   DateTime? _resolvePrayerReminderScheduleDate({
@@ -1077,6 +1235,9 @@ class NotificationService {
     if (computedNotificationDate.isAfter(now)) {
       return computedNotificationDate;
     }
+
+    // Android may have already delivered this alarm while Flutter was closed.
+    if (_isAndroidPlatform) return null;
 
     final pastDuration = now.difference(computedNotificationDate);
     if (pastDuration <= _nearPastReminderTolerance) {
@@ -1093,7 +1254,8 @@ class NotificationService {
       return safeDate;
     }
 
-    final allowPastDueForThisPrayer = allowPastDuePrayerReminders &&
+    final allowPastDueForThisPrayer =
+        allowPastDuePrayerReminders &&
         (pastDuePrayerName == null || pastDuePrayerName == prayerName);
     if (allowPastDueForThisPrayer && prayerDateTime.isAfter(now)) {
       final safeDate = _safeScheduleDateBeforePrayer(
@@ -1121,7 +1283,7 @@ class NotificationService {
     return null;
   }
 
-  DateTime _safeScheduleDateBeforePrayer({
+  DateTime? _safeScheduleDateBeforePrayer({
     required DateTime now,
     required DateTime prayerDateTime,
   }) {
@@ -1135,22 +1297,7 @@ class NotificationService {
       return now.add(const Duration(seconds: 1));
     }
 
-    return safeDate;
-  }
-
-  bool _isSameDate(DateTime first, DateTime second) {
-    return first.year == second.year &&
-        first.month == second.month &&
-        first.day == second.day;
-  }
-
-  String _formatLogDate(DateTime dateTime) {
-    return '${dateTime.year}-${_twoDigits(dateTime.month)}-'
-        '${_twoDigits(dateTime.day)}';
-  }
-
-  String _twoDigits(int value) {
-    return value.toString().padLeft(2, '0');
+    return null;
   }
 
   Future<void> _debugPrintPendingNotificationRequests(String context) async {
@@ -1179,17 +1326,16 @@ class NotificationService {
     }
   }
 
-  int _notificationId(String city, PrayerTime prayerTime) {
-    final hash =
-        '${city}_${prayerTime.name}_${prayerTime.hour}_${prayerTime.minute}'
-                .hashCode &
-            0x7fffffff;
-    return _prayerNotificationIdBase + hash % _prayerNotificationIdRange;
-  }
+  int _prayerSlot(int index, bool atTime) =>
+      300000 + index * 2 + (atTime ? 1 : 0);
+
+  bool _isLegacyPrayerId(int id) =>
+      id >= _prayerNotificationIdBase &&
+      id < _prayerNotificationIdBase + _prayerNotificationIdRange;
 
   int _fridayNotificationId(String city, DateTime date) {
-    final hash = '${city}_friday_${date.year}_${date.month}_${date.day}'
-            .hashCode &
+    final hash =
+        '${city}_friday_${date.year}_${date.month}_${date.day}'.hashCode &
         0x7fffffff;
     return _fridayNotificationIdBase + hash % _fridayNotificationIdRange;
   }
@@ -1216,6 +1362,51 @@ class NotificationService {
     return !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   }
 
+  bool get _usesNativePrayerAlarms =>
+      _isAndroidPlatform && identical(this, instance);
+
+  Future<NotificationScheduleResult> _reconcileNativePrayerAlarms(
+    String? city, {
+    bool refresh = false,
+  }) async {
+    try {
+      if (!_isInitialized) await initialize();
+      var plan = await _androidPrayerAlarms.invokeMapMethod<String, bool>(
+        'reconcile',
+        {'refresh': refresh},
+      );
+      final place = city == null
+          ? null
+          : TurkeyLocationSelection.tryParse(city);
+      if (place != null && plan?['needsCoordinates'] == true) {
+        try {
+          final coordinate = await TurkeyLocationCoordinateResolver()
+              .resolve(place)
+              .timeout(const Duration(seconds: 10));
+          plan = await _androidPrayerAlarms
+              .invokeMapMethod<String, bool>('reconcile', {
+                'city': place.displayName,
+                'latitude': coordinate.latitude,
+                'longitude': coordinate.longitude,
+                'refresh': true,
+              });
+        } catch (_) {
+          // The verified local plan is usable without a coordinate for refresh.
+        }
+      }
+      return NotificationScheduleResult(
+        scheduledAny: plan?['scheduledAny'] ?? false,
+        exactAlarmPermissionRequired:
+            plan?['exactAlarmPermissionRequired'] ?? false,
+      );
+    } on PlatformException {
+      return const NotificationScheduleResult(
+        scheduledAny: false,
+        failed: true,
+      );
+    }
+  }
+
   bool _isExactAlarmPermissionError(Object error) {
     return error is PlatformException &&
             error.code == _exactAlarmPermissionErrorCode ||
@@ -1227,9 +1418,11 @@ class NotificationScheduleResult {
   const NotificationScheduleResult({
     required this.scheduledAny,
     this.exactAlarmPermissionRequired = false,
+    this.failed = false,
   });
 
   final bool scheduledAny;
+  final bool failed;
   final bool exactAlarmPermissionRequired;
 
   String? get userMessage {

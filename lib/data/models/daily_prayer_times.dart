@@ -9,6 +9,8 @@ class DailyPrayerTimes {
   });
 
   final String city;
+
+  /// The Gregorian day at the prayer location, represented by its date fields.
   final DateTime date;
   final List<PrayerTime> prayerTimes;
   final String? hijriDateText;
