@@ -8,66 +8,43 @@
     body {
       font-family: Arial, sans-serif;
       max-width: 800px;
-      margin: 40px auto;
+      margin: clamp(20px, 5vw, 40px) auto;
       padding: 0 20px;
       line-height: 1.6;
       color: #222;
+      overflow-wrap: break-word;
     }
-    h1 { color: #00695c; }
+    h1 { color: #00695c; line-height: 1.2; }
+    h2 { line-height: 1.3; }
   </style>
 </head>
 <body>
   <h1>Ezan Zamanı Gizlilik Politikası</h1>
-
-  <p><strong>Son güncelleme:</strong> 11 Haziran 2026</p>
-
-  <p>
-    Ezan Zamanı, namaz vakitlerini göstermek, namaz vakti hatırlatmaları
-    göndermek ve kıble yönünü bulmaya yardımcı olmak amacıyla geliştirilmiştir.
-  </p>
-
-  <h2>Kullanılan Veriler ve İzinler</h2>
-
-  <p>
-    Uygulama, namaz vakitlerini almak ve güncel bilgileri göstermek için
-    internet bağlantısı kullanır.
-  </p>
-
-  <p>
-    Konum bilgisi yalnızca bulunduğunuz şehir veya ilçeye göre namaz
-    vakitlerini belirlemek ve kıble yönünü hesaplamak için kullanılır.
-    Konum bilginiz bu amaçlar dışında kullanılmaz.
-  </p>
-
-  <p>
-    Bildirim izni yalnızca namaz vakti hatırlatmaları ve kullanıcı tarafından
-    seçilen bildirimleri göndermek için kullanılır.
-  </p>
-
-  <h2>Reklamlar</h2>
-
-  <p>
-    Uygulamada reklam göstermek için Google AdMob hizmeti kullanılabilir.
-    Reklam hizmetleri, Google tarafından belirlenen reklam ve gizlilik
-    kurallarına tabidir.
-  </p>
-
-  <h2>Verilerin Paylaşımı</h2>
-
-  <p>
-    Ezan Zamanı, kişisel verilerinizi satmaz. Uygulama hassas kişisel
-    verilerinizi ticari amaçlarla üçüncü taraflara aktarmaz.
-  </p>
-
+  <p><strong>Yürürlük tarihi:</strong> <time datetime="2026-12-06">6 Aralık 2026</time></p>
+  <p>Ezan Zamanı seçtiğiniz yer için namaz vakitlerini, Ramazan imsakiyesini ve kıble yönünü gösterir. İsterseniz vakit hatırlatmaları ayarlayabilirsiniz. Uygulamada hesap oluşturma veya harici hesapla giriş bulunmaz.</p>
+  <h2>Konum ve vakit sorguları</h2>
+  <p>Android 1.0.1 sürümünde <strong>Konumum</strong> düğmesine dokunup sistem izni verdiğinizde uygulama yaklaşık cihaz konumunu bir defalık isteyebilir. Önerilen il veya ilçeyi onaylayabilir ya da elle seçim yapabilirsiniz. Bu sürüm Android’de kıble açısını seçili yer üzerinden hesaplar. Android 1.0.1’den önceki sürümlerde Konumum veya Kıble ekranı, verdiğiniz sistem iznine bağlı olarak hassas konum isteyebilir.</p>
+  <p>iOS’ta Konumum veya Kıble ekranı cihaz konumu isteyebilir. Konumun doğruluğu verdiğiniz izne ve iOS’un Hassas Konum ayarına bağlıdır. Android ve iOS’ta konum izinlerini cihaz ayarlarından yönetebilirsiniz.</p>
+  <p>Konumum özelliği, koordinatlardan il ve ilçe bulmak için cihaz platformunun coğrafi kodlama hizmetini kullanır. Yer koordinatı hazır bulunmadığında platform hizmetine il veya ilçe adı da iletilebilir. Bu hizmet, cihazın yapılandırmasına göre bir ağ sağlayıcısı kullanabilir.</p>
+  <p>Namaz vakitlerini getirmek için Aladhan’a HTTPS üzerinden seçili yerin koordinatları, tarih ve hesaplama yöntemi gönderilir. İmsakiye sorguları il veya ilçe, ülke, takvim ve yöntem bilgisi kullanır. Vakit sorgusundaki koordinatlar seçili yeri temsil eder. Yer elle seçildiğinde de çevrimiçi vakit sorgusu bu yer bilgisiyle yapılır.</p>
+  <p>Android 1.0.1 sürümünde bildirim takvimini güncel tutmak için uygulama açık değilken de Aladhan’dan vakit bilgisi istenebilir. Bu sorgular daha önce seçtiğiniz il veya ilçeyi temsil eden koordinatları, ilgili tarihleri ve hesaplama yöntemini kullanır. Android’in arka plan çalışma koşulları sorgunun zamanını etkiler.</p>
+  <p>Güncellemeden sonra uygulama, seçili yerin koordinatlarını o yer için cihazda kayıtlı bilgilerden veya uygulamayla gelen il ve ilçe koordinat kataloğundan alabilir. Bu arka plan vakit sorguları için cihazınızın anlık konumu istenmez. Bazı yerlerde bu işlem için uygulamayı açmanız gerekebilir. Doğrulanmış vakitler mevcut olduğunda Android, hatırlatmaları bugün dahil yedi takvim gününe kadar cihazda planlayabilir.</p>
+  <h2>Reklam ve gizlilik tercihleri</h2>
+  <p>Uygulama reklam göstermek için Google AdMob kullanır. Android’de Google Mobile Ads SDK, varsayılan olarak IP adresi, reklam veya cihaz tanımlayıcıları, uygulama etkileşimleri, kilitlenme günlükleri ve performans tanılama bilgilerini toplar ve Google ile paylaşır. Google bu verileri reklam sunma, ölçüm ve sahtekârlığı önleme amacıyla işleyebilir. Verilerin işlenmesi SDK sürümüne, reklam yapılandırmasına ve gizlilik tercihlerinize göre değişebilir. Cihaz konum izni kapalıyken de IP adresinden genel konum tahmini yapılabilir.</p>
+  <p>Uygulama sürümüne ve bölgeye bağlı olarak Google’ın UMP gizlilik formu gösterilebilir. Sunulduğu durumlarda reklam gizliliği tercihlerinizi <strong>Ayarlar → Gizlilik Seçenekleri</strong> üzerinden yönetebilirsiniz. iOS’ta Apple’ın Uygulama Takibi Şeffaflığı (ATT) izni de istenebilir. Takip veya reklam kişiselleştirme tercihleriniz, reklam sunumu ve güvenlik için gerekli bazı işlemleri durdurmayabilir.</p>
+  <h2>Yerel saklama ve bildirimler</h2>
+  <p>Seçili yer, favoriler, tema, vakit önbelleği ve bildirim tercihleri cihazda saklanabilir. Android ana ekran widget’ı seçili yer adını ve vakitleri cihazdaki verilerden okur. Hatırlatmalar cihazda planlanır. Bunları uygulama ayarlarından ve cihazın bildirim ayarlarından yönetebilirsiniz.</p>
+  <p>Cihazınızın sunduğu uygulama verisi temizleme veya kaldırma seçenekleri yerel verileri yönetmenizi sağlar. Cihaz yedekleri işletim sistemi ayarlarınıza bağlıdır. Yerel temizleme, Aladhan, Google veya başka bir platform sağlayıcısı tarafından işlenmiş kayıtları otomatik olarak silmez. Harici kayıtlarla ilgili saklama ve silme bilgileri için ilgili sağlayıcının açıklamalarına başvurabilirsiniz.</p>
   <h2>İletişim</h2>
-
-  <p>
-    Gizlilik politikasıyla ilgili sorularınız için bizimle şu e-posta adresi
-    üzerinden iletişime geçebilirsiniz:
-  </p>
-
-  <p>
-    <strong>veles10@gmail.com</strong>
-  </p>
+  <p>Gizlilikle ilgili sorularınız için <strong>veles10@gmail.com</strong> adresine yazabilirsiniz.</p>
+  <ul>
+    <li><a href="https://policies.google.com/privacy">Google gizlilik politikası</a></li>
+    <li><a href="https://developers.google.com/admob/android/privacy/play-data-disclosure">Google AdMob veri açıklaması</a></li>
+    <li><a href="https://developer.android.com/reference/android/location/Geocoder">Android coğrafi kodlama</a></li>
+    <li><a href="https://developer.apple.com/documentation/corelocation/clgeocoder">Apple coğrafi kodlama</a></li>
+    <li><a href="https://www.apple.com/legal/privacy/">Apple gizlilik politikası</a></li>
+    <li><a href="https://aladhan.com/credits-and-terms">Aladhan hizmet koşulları</a></li>
+    <li><a href="https://aladhan.com/prayer-times-api">Aladhan vakit hizmeti</a></li>
+  </ul>
 </body>
 </html>
